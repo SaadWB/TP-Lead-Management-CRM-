@@ -143,6 +143,10 @@ export function normalizeCallOutcome(raw: string | null | undefined): string {
     return val;
   }
   const lower = val.toLowerCase().replace(/[\/\-_]/g, ' ').replace(/\s+/g, ' ');
+  // Admin-defined outcomes such as "Second Call Attempt" or "Not Connected – 2nd try" must be kept
+  // exactly as configured. Fuzzy keyword matching used to rewrite them (e.g. "Not Connected…" became
+  // "Connected – Discussed"), so the selected value never stuck.
+  if (lower.includes('attempt') || lower.includes('not connected')) return val;
   if (lower.includes('no answer') || lower.includes('ringing')) return 'No Answer';
   if (lower.includes('busy') || lower.includes('declined')) return 'Busy';
   if (lower.includes('cut')) return 'Call Cut';
@@ -220,6 +224,17 @@ export function getOutcomeConnection(
   raw: string | null | undefined
 ): 'CONNECTED' | 'NOT_CONNECTED' | 'UNKNOWN' {
   if (!raw) return 'UNKNOWN';
+  const lowerRaw = raw.toLowerCase();
+  if (
+    lowerRaw.includes('attempt') ||
+    lowerRaw.includes('not connected') ||
+    lowerRaw.includes('not reachable') ||
+    lowerRaw.includes('unreachable') ||
+    lowerRaw.includes('switched off') ||
+    lowerRaw.includes('no response')
+  ) {
+    return 'NOT_CONNECTED';
+  }
   const norm = normalizeCallOutcome(raw);
   if (!norm || norm === 'New Lead') return 'UNKNOWN';
   if ((NOT_CONNECTED_OUTCOMES as readonly string[]).includes(norm)) return 'NOT_CONNECTED';

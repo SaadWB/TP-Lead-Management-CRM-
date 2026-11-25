@@ -40,6 +40,7 @@ import {
   Check,
 } from 'lucide-react';
 import { WhatsAppButton } from '@/components/leads/WhatsAppButton';
+import { useOutcomeRules } from '@/lib/outcomeRules';
 
 const LeadDrawer = dynamic(() => import('@/components/leads/LeadDrawer').then((m) => m.LeadDrawer), {
   ssr: false,
@@ -64,6 +65,7 @@ function AdminLeadsContent() {
 
   const [leads, setLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedLeadId, setSelectedLeadId] = useState<string | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -75,7 +77,13 @@ function AdminLeadsContent() {
   const [salesStageFilter, setSalesStageFilter] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
   const [telecallerFilter, setTelecallerFilter] = useState('');
-  const [sourceFilter, setSourceFilter] = useState('');
+  // ?source=Website (old Website Leads links) pre-selects the source filter
+  const [sourceFilter, setSourceFilter] = useState(() => (searchParams ? searchParams.get('source') || '' : ''));
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [totalCount, setTotalCount] = useState(0);
+  const requestSeqRef = React.useRef(0);
+  const outcomeRules = useOutcomeRules();
   const [sourceOptions, setSourceOptions] = useState<string[]>([]);
   const [pipelineOptions, setPipelineOptions] = useState<string[]>([
     'New Lead',
@@ -149,9 +157,22 @@ function AdminLeadsContent() {
     lost: 'Lost Leads',
   };
 
+  // Debounce the search box: the server searches ALL leads, not just the rows on screen
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(searchTerm.trim()), 300);
+    return () => clearTimeout(t);
+  }, [searchTerm]);
+
+  // Any filter change goes back to page 1
+  useEffect(() => {
+    setCurrentPage(1);
+    setSelectedLeadIds([]);
+  }, [stageFilter, outcomeFilter, salesStageFilter, priorityFilter, telecallerFilter, sourceFilter, currentKpi, debouncedSearch, sortOrder, pageSize]);
+
   useEffect(() => {
     fetchLeads();
-  }, [stageFilter, outcomeFilter, salesStageFilter, priorityFilter, telecallerFilter, sourceFilter, currentKpi]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stageFilter, outcomeFilter, salesStageFilter, priorityFilter, telecallerFilter, sourceFilter, currentKpi, debouncedSearch, sortOrder, pageSize, currentPage]);
 
   // Keep table data continuously fresh without manual refresh
   useEffect(() => {
@@ -188,7 +209,8 @@ function AdminLeadsContent() {
       window.removeEventListener('crm:lead-deleted', handleLeadDeleted);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [stageFilter, outcomeFilter, salesStageFilter, priorityFilter, telecallerFilter, sourceFilter, currentKpi]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stageFilter, outcomeFilter, salesStageFilter, priorityFilter, telecallerFilter, sourceFilter, currentKpi, debouncedSearch, sortOrder, pageSize, currentPage]);
 
   useEffect(() => {
     loadTelecallers();
@@ -232,8 +254,20 @@ function AdminLeadsContent() {
     }
   }
 
+  /**
+   * Server-side paging. The table used to request the first 2,000 leads sorted OLDEST first and
+   * filter/paginate in the browser, so once the database grew past 2,000 rows every new lead was
+   * missing, and the heavy payload (activities, call logs, tasks per lead) could time out on Vercel,
+   * leaving the table empty. Now only the current page is loaded, with a slim row payload.
+   */
   async function fetchLeads(bypassCache = false, isSilent = false) {
-    const params: any = { limit: 2000 };
+    const params: any = {
+      page: pageSize === 0 ? 1 : currentPage,
+      limit: pageSize === 0 ? 5000 : pageSize,
+      view: 'table',
+      sortBy: 'createdAt',
+      sortOrder,
+    };
     if (currentKpi) params.kpi = currentKpi;
     if (stageFilter) params.pipelineStage = stageFilter;
     if (outcomeFilter) params.lastCallOutcome = outcomeFilter;
@@ -241,31 +275,39 @@ function AdminLeadsContent() {
     if (priorityFilter) params.priority = priorityFilter;
     if (telecallerFilter) params.assignedTelecallerId = telecallerFilter;
     if (sourceFilter) params.leadSource = sourceFilter;
+    if (debouncedSearch) params.search = debouncedSearch;
 
-    // Fast 0ms cache display: If cached leads exist, render table immediately
+    const seq = ++requestSeqRef.current;
     const cacheKey = getCacheKey('/leads', params);
     if (!bypassCache) {
-      const cached = getMemoryCache<Lead[]>(cacheKey);
-      if (cached && cached.length > 0) {
-        setLeads(cached);
+      const cached = getMemoryCache<{ rows: Lead[]; total: number }>(`${cacheKey}#page`);
+      if (cached) {
+        setLeads(cached.rows);
+        setTotalCount(cached.total);
         setLoading(false);
-      } else if (!isSilent && leads.length === 0) {
+      } else if (!isSilent) {
         setLoading(true);
       }
-    } else if (!isSilent && leads.length === 0) {
+    } else if (!isSilent) {
       setLoading(true);
     }
 
     try {
       const res = await api.get<Lead[]>('/leads', params);
+      if (seq !== requestSeqRef.current) return; // a newer request (filter/page change) is in flight
+      setLoadError(null);
       if (res.success && res.data) {
-        setMemoryCache(cacheKey, res.data);
+        const total = typeof res.meta?.total === 'number' ? res.meta.total : res.data.length;
+        setMemoryCache(`${cacheKey}#page`, { rows: res.data, total });
         setLeads(res.data);
+        setTotalCount(total);
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
       console.error('Failed to fetch leads:', err);
+      setLoadError(err?.message || 'Could not load leads. Please try again.');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
   }
 
@@ -351,33 +393,52 @@ function AdminLeadsContent() {
     }
   }
 
-  // Row-level call outcome update
+  // Row-level call outcome update — same process as the telecaller screens (activity log,
+  // follow-up task, admin-configured rules such as "requires date & time")
   async function handleSingleOutcomeUpdate(leadId: string, lastCallOutcome: string) {
     const lead = leads.find((l) => l.id === leadId);
-    if (!lead) return;
+    if (!lead || !lastCallOutcome || lead.lastCallOutcome === lastCallOutcome) return;
 
-    if (lastCallOutcome === 'Call Back Later' || lastCallOutcome === 'Demo Scheduled') {
+    const rule = outcomeRules.getRule(lastCallOutcome);
+    const hasFutureFollowUp = Boolean(
+      lead.nextFollowUpDate && new Date(lead.nextFollowUpDate).getTime() > Date.now()
+    );
+    if (rule.requiresDateTime || (rule.requiresNextFollowUp && !hasFutureFollowUp)) {
       setOutcomePromptLead({ lead, newOutcome: lastCallOutcome });
-      setOutcomePromptDate(lead.nextFollowUpDate ? toDatetimeLocalValue(lead.nextFollowUpDate) : '');
+      setOutcomePromptDate(hasFutureFollowUp ? toDatetimeLocalValue(lead.nextFollowUpDate!) : '');
       return;
     }
 
-    setLeads((prev) =>
-      prev.map((l) => (l.id === leadId ? { ...l, lastCallOutcome: lastCallOutcome || null } : l))
-    );
+    await saveOutcome(lead, lastCallOutcome);
+  }
 
+  async function saveOutcome(lead: Lead, newOutcome: string, nextFollowUpDate?: string) {
+    const closes = outcomeRules.getRule(newOutcome).closesLead;
+    setLeads((prev) =>
+      prev.map((l) =>
+        l.id === lead.id
+          ? {
+              ...l,
+              lastCallOutcome: newOutcome,
+              ...(nextFollowUpDate ? { nextFollowUpDate } : {}),
+              ...(closes ? { nextFollowUpDate: null } : {}),
+            }
+          : l
+      )
+    );
     try {
-      const res = await api.patch<Lead>(`/leads/${leadId}`, {
-        lastCallOutcome: lastCallOutcome || null,
+      const res = await api.post<Lead>(`/leads/${lead.id}/stage`, {
+        lastCallOutcome: newOutcome,
         pipelineStage: lead.pipelineStage,
+        ...(nextFollowUpDate ? { nextFollowUpDate } : {}),
       });
       if (res.success && res.data) {
-        setLeads((prev) => prev.map((l) => (l.id === leadId ? { ...l, ...res.data } : l)));
+        setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, ...res.data } : l)));
         updateCachedLead(res.data);
-        invalidateCache('/reports/dashboard');
+        invalidateCache('/reports');
       }
     } catch (err: any) {
-      setLeads((prev) => prev.map((l) => (l.id === leadId ? lead : l)));
+      setLeads((prev) => prev.map((l) => (l.id === lead.id ? lead : l)));
       alert(err.message || 'Failed to update call outcome');
     }
   }
@@ -397,30 +458,7 @@ function AdminLeadsContent() {
     const isoDate = toIsoFromDatetimeLocal(outcomePromptDate);
     setOutcomePromptLead(null);
     setOutcomePromptDate('');
-
-    setLeads((prev) =>
-      prev.map((l) =>
-        l.id === lead.id
-          ? { ...l, lastCallOutcome: newOutcome || null, nextFollowUpDate: isoDate }
-          : l
-      )
-    );
-
-    try {
-      const res = await api.patch<Lead>(`/leads/${lead.id}`, {
-        lastCallOutcome: newOutcome,
-        nextFollowUpDate: isoDate,
-        pipelineStage: lead.pipelineStage,
-      });
-      if (res.success && res.data) {
-        setLeads((prev) => prev.map((l) => (l.id === lead.id ? { ...l, ...res.data } : l)));
-        updateCachedLead(res.data);
-        invalidateCache('/reports/dashboard');
-      }
-    } catch (err: any) {
-      setLeads((prev) => prev.map((l) => (l.id === lead.id ? lead : l)));
-      alert(err.message || 'Failed to update call outcome');
-    }
+    await saveOutcome(lead, newOutcome, isoDate || undefined);
   }
 
   // Bulk priority update
@@ -512,54 +550,14 @@ function AdminLeadsContent() {
     }
   }
 
-  const filteredLeads = leads.filter((lead) => {
-    if (!lead) return false;
-    // Website source leads only show in website leads module, not in global leads table
-    const src = (lead.leadSource || '').toLowerCase();
-    if (src.includes('website')) return false;
-
-    const won = isLeadClosedWon(lead);
-    if (stageFilter) {
-      if (stageFilter === 'Closed Won') {
-        if (!won && lead.pipelineStage !== 'Closed Won') return false;
-      } else {
-        // Any running pipeline stage must never show Closed Won leads!
-        if (won) return false;
-        if (lead.pipelineStage !== stageFilter && normalizePipelineStage(lead.pipelineStage) !== stageFilter) {
-          return false;
-        }
-      }
-    }
-    if (outcomeFilter && lead.lastCallOutcome !== outcomeFilter) return false;
-    if (!searchTerm) return true;
-    const q = searchTerm.toLowerCase();
-    return (
-      (lead.companyName || '').toLowerCase().includes(q) ||
-      (lead.contactPerson && lead.contactPerson.toLowerCase().includes(q)) ||
-      (lead.alternateName && lead.alternateName.toLowerCase().includes(q)) ||
-      (lead.phone || '').toLowerCase().includes(q) ||
-      (lead.alternatePhone && lead.alternatePhone.toLowerCase().includes(q)) ||
-      (lead.serviceProduct && lead.serviceProduct.toLowerCase().includes(q))
-    );
-  });
-
-  // Sort leads ascending according to date per Requirement 1 & 4
-  const sortedLeads = React.useMemo(() => {
-    return [...filteredLeads].sort((a, b) => {
-      const dateA = new Date(a.createdAt).getTime();
-      const dateB = new Date(b.createdAt).getTime();
-      if (dateA !== dateB) return dateA - dateB; // Ascending order
-      return (a.id || '').localeCompare(b.id || '');
-    });
-  }, [filteredLeads]);
-
-  // Paginated leads (Default 150+ rows per page per Requirement 4)
-  const paginatedLeads = React.useMemo(() => {
-    if (pageSize === 0) return sortedLeads;
-    const start = (currentPage - 1) * pageSize;
-    return sortedLeads.slice(start, start + pageSize);
-  }, [sortedLeads, currentPage, pageSize]);
-  const totalPages = pageSize === 0 ? 1 : Math.ceil(sortedLeads.length / pageSize);
+  // Filtering, searching, sorting and paging all happen on the server now.
+  // Website leads are regular leads and show here like any other source.
+  const filteredLeads = leads.filter(Boolean);
+  const sortedLeads = filteredLeads;
+  const paginatedLeads = filteredLeads;
+  const totalPages = pageSize === 0 ? 1 : Math.max(1, Math.ceil(totalCount / pageSize));
+  const pageStart = totalCount === 0 ? 0 : pageSize === 0 ? 1 : (currentPage - 1) * pageSize + 1;
+  const pageEnd = pageSize === 0 ? leads.length : Math.min(currentPage * pageSize, totalCount);
 
   function toggleSelectAll() {
     if (selectedLeadIds.length === sortedLeads.length) {
@@ -596,7 +594,7 @@ function AdminLeadsContent() {
                 <Filter className="h-3 w-3" />
                 {kpiTitles[currentKpi] || currentKpi}
                 <span className="bg-sky-700/80 px-1.5 py-0.2 rounded text-[11px]">
-                  {filteredLeads.length}
+                  {totalCount}
                 </span>
               </span>
             </div>
@@ -624,12 +622,14 @@ function AdminLeadsContent() {
               className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 font-semibold focus:outline-none focus:ring-1 focus:ring-sky-500 cursor-pointer"
             >
               <option value="">All Stages</option>
-              {TELECALLER_KANBAN_COLUMNS.map((col) => (
-                <option key={col.id} value={col.id}>
-                  {col.title}
-                </option>
-              ))}
-              <option value="CONVERTED">Won / Converted</option>
+              {Array.from(new Set([...pipelineOptions.filter((p) => p !== 'Closed Won'), ...TELECALLER_KANBAN_COLUMNS.map((c) => c.id)]))
+                .filter((p) => p !== 'Closed Won')
+                .map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              <option value="Closed Won">Won / Converted</option>
               <option value="LOST">Lost</option>
             </select>
 
@@ -639,7 +639,7 @@ function AdminLeadsContent() {
               className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 font-semibold focus:outline-none focus:ring-1 focus:ring-sky-500 cursor-pointer"
             >
               <option value="">All Call Outcomes</option>
-              {TELECALLER_CALL_OUTCOMES.map((oc) => (
+              {outcomeRules.names.map((oc) => (
                 <option key={oc} value={oc}>
                   {oc}
                 </option>
@@ -690,7 +690,7 @@ function AdminLeadsContent() {
               className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 font-semibold focus:outline-none focus:ring-1 focus:ring-sky-500 cursor-pointer"
             >
               <option value="">All Lead Sources</option>
-              {sourceOptions.map((src) => (
+              {Array.from(new Set([...sourceOptions, ...(sourceFilter ? [sourceFilter] : [])])).map((src) => (
                 <option key={src} value={src}>
                   {src}
                 </option>
@@ -780,8 +780,33 @@ function AdminLeadsContent() {
 
         {/* Leads Count & Table */}
         <div className="flex items-center justify-between text-xs font-bold text-slate-600 px-1">
-          <span>Showing {sortedLeads.length} leads</span>
+          <span>
+            {loading && leads.length === 0
+              ? 'Loading leads...'
+              : totalCount === 0
+                ? 'No leads'
+                : `Showing ${pageStart}–${pageEnd} of ${totalCount} leads`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
+            className="text-xs font-bold text-sky-700 hover:text-sky-900 px-2 py-1 rounded-lg hover:bg-sky-50 cursor-pointer"
+            title="Change sort order by date added"
+          >
+            {sortOrder === 'asc' ? 'Oldest first ↓' : 'Newest first ↓'}
+          </button>
         </div>
+
+        {loadError && (
+          <div className="flex items-center justify-between gap-3 bg-rose-50 border border-rose-200 text-rose-800 px-4 py-2.5 rounded-xl text-xs font-semibold">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4" /> {loadError}
+            </span>
+            <button onClick={() => fetchLeads(true)} className="underline font-bold cursor-pointer">
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Mobile Cards View (< md) */}
         <div className="md:hidden space-y-3">
@@ -827,7 +852,7 @@ function AdminLeadsContent() {
                         )}
                       </button>
                       <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-black text-xs shrink-0">
-                        #{index + 1}
+                        #{(pageStart || 1) + index}
                       </span>
                       <div className="min-w-0">
                         <h3
@@ -916,7 +941,7 @@ function AdminLeadsContent() {
                         className={`w-full text-[11px] font-bold rounded-md px-2 py-1 border cursor-pointer ${outcome.bg} ${outcome.text} ${outcome.border}`}
                       >
                         <option value="" className="bg-slate-50 text-slate-700 font-normal">-- No Outcome --</option>
-                        {callOutcomeOptions.map((opt) => {
+                        {Array.from(new Set([...callOutcomeOptions, ...(lead.lastCallOutcome ? [lead.lastCallOutcome] : [])])).map((opt) => {
                           const optOutcome = getOutcomeColor(opt);
                           return (
                             <option key={opt} value={opt} className={`${optOutcome.bg} ${optOutcome.text} font-bold`}>
@@ -1337,7 +1362,7 @@ function AdminLeadsContent() {
                               className={`w-full max-w-full truncate text-[11px] font-bold rounded px-1.5 py-1 border cursor-pointer ${outcome.bg} ${outcome.text} ${outcome.border} focus:outline-none focus:ring-1 focus:ring-sky-500`}
                             >
                               <option value="" className="bg-slate-50 text-slate-700 font-normal">-- No Outcome --</option>
-                              {callOutcomeOptions.map((opt) => {
+                              {Array.from(new Set([...callOutcomeOptions, ...(lead.lastCallOutcome ? [lead.lastCallOutcome] : [])])).map((opt) => {
                                 const optOutcome = getOutcomeColor(opt);
                                 return (
                                   <option key={opt} value={opt} className={`${optOutcome.bg} ${optOutcome.text} font-bold`}>
@@ -1508,14 +1533,11 @@ function AdminLeadsContent() {
                 </select>
                 <span className="text-slate-400">|</span>
                 <span className="font-semibold text-slate-700">
-                  {sortedLeads.length === 0
+                  {totalCount === 0
                     ? '0 leads'
                     : pageSize === 0
-                      ? `Showing all ${sortedLeads.length} leads`
-                      : `Showing ${(currentPage - 1) * pageSize + 1} - ${Math.min(
-                        currentPage * pageSize,
-                        sortedLeads.length
-                      )} of ${sortedLeads.length}`}
+                      ? `Showing all ${leads.length} of ${totalCount} leads`
+                      : `Showing ${pageStart} - ${pageEnd} of ${totalCount}`}
                 </span>
               </div>
 

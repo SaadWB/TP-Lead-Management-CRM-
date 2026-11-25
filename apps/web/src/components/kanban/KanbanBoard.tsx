@@ -13,7 +13,7 @@ import {
   DragEndEvent,
 } from '@dnd-kit/core';
 import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
-import { Lead, TELECALLER_KANBAN_COLUMNS, isLeadClosedWon } from '@crm/shared';
+import { Lead, TELECALLER_KANBAN_COLUMNS, isLeadClosedWon, normalizePipelineStage } from '@crm/shared';
 import { KanbanColumn } from './KanbanColumn';
 import { KanbanCard } from './KanbanCard';
 import { HandoverModal } from './HandoverModal';
@@ -61,7 +61,9 @@ export function KanbanBoard({ leads, onLeadsChange, onCardClick, customColumns }
 
     // Target can be a column container ID or another card in a column
     let targetStage: string | undefined;
-    const isColumn = TELECALLER_KANBAN_COLUMNS.some((col) => col.id === over.id);
+    const isColumn =
+      TELECALLER_KANBAN_COLUMNS.some((col) => col.id === over.id) ||
+      (customColumns || []).some((col) => col.id === over.id);
 
     if (isColumn) {
       targetStage = String(over.id);
@@ -171,7 +173,7 @@ export function KanbanBoard({ leads, onLeadsChange, onCardClick, customColumns }
                 }
                 // Closed Won leads should NEVER show in any running pipeline stage!
                 if (won) return false;
-                return l.pipelineStage === column.id;
+                return l.pipelineStage === column.id || normalizePipelineStage(l.pipelineStage) === column.id;
               })
               .sort((a, b) => {
                 // Ascending order according to date

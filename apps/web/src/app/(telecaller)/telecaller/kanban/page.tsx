@@ -10,6 +10,7 @@ import {
   TELECALLER_CALL_OUTCOMES,
   Priority,
 } from '@crm/shared';
+import { useOutcomeRules } from '@/lib/outcomeRules';
 import { api } from '@/lib/apiClient';
 import { useSWRData } from '@/lib/apiCache';
 import { RefreshCw, Filter, Phone, CheckCircle2 } from 'lucide-react';
@@ -25,6 +26,17 @@ const CallLogModal = dynamic(() => import('@/components/leads/CallLogModal').the
 const DEFAULT_PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
 
 export default function TelecallerCallingDashboardPage() {
+  const outcomeRules = useOutcomeRules();
+  // Custom pipeline stages from admin settings get their own board columns
+  const { data: optionsData } = useSWRData<{ pipelineStages?: { name: string; isActive: boolean; order?: number }[] }>('/options');
+  const customColumns = useMemo(
+    () =>
+      (optionsData?.pipelineStages || [])
+        .filter((st) => st.isActive)
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+        .map((st) => ({ id: st.name, title: st.name, color: 'slate', description: 'Custom stage' })),
+    [optionsData]
+  );
   const { data: cachedLeads, loading: swrLoading, mutate: mutateLeads, refresh: refreshLeads } =
     useSWRData<Lead[]>('/leads', { limit: 1000 });
 
@@ -109,7 +121,7 @@ export default function TelecallerCallingDashboardPage() {
               className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-slate-700 font-semibold focus:outline-none focus:ring-1 focus:ring-sky-500 cursor-pointer"
             >
               <option value="">All Call Outcomes</option>
-              {TELECALLER_CALL_OUTCOMES.map((oc) => (
+              {outcomeRules.names.map((oc) => (
                 <option key={oc} value={oc}>
                   {oc}
                 </option>
@@ -144,6 +156,7 @@ export default function TelecallerCallingDashboardPage() {
         {/* Dedicated Kanban Board */}
         <div className="flex-1 min-h-[600px] overflow-hidden">
           <KanbanBoard
+            customColumns={customColumns}
             leads={filteredLeads}
             onLeadsChange={(updatedLeads) => {
               setLeads(updatedLeads);

@@ -211,6 +211,7 @@ export function LeadDrawer({
       alert(err.message || 'Failed to update outcome');
       setLead(lead);
       onLeadUpdated(lead);
+      updateCachedLead(lead);
     }
   }
 
@@ -716,7 +717,7 @@ export function LeadDrawer({
                       } focus:outline-none focus:ring-1 focus:ring-sky-500`}
                     >
                       <option value="" className="bg-white text-slate-600 font-normal">-- Select Outcome --</option>
-                      {outcomeOptions.map((o) => (
+                      {Array.from(new Set([...outcomeOptions, ...(lead.lastCallOutcome ? [lead.lastCallOutcome] : [])])).map((o) => (
                         <option key={o} value={o} className="bg-white text-slate-800 font-semibold">
                           {o}
                         </option>

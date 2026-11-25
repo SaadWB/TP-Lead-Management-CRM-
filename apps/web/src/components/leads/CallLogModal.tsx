@@ -13,6 +13,7 @@ import { WhatsAppIcon } from './WhatsAppButton';
 import { openWhatsAppChat } from '@/lib/whatsapp';
 import { toDatetimeLocalValue, toIsoFromDatetimeLocal, getMinDatetimeLocal } from '@/lib/utils';
 import { DateTimePicker } from './DateTimePicker';
+import { useOutcomeRules } from '@/lib/outcomeRules';
 
 interface CallLogModalProps {
   isOpen: boolean;
@@ -23,7 +24,8 @@ interface CallLogModalProps {
 
 export function CallLogModal({ isOpen, onClose, lead, onSuccess }: CallLogModalProps) {
   const { user } = useAuth();
-  const [outcome, setOutcome] = useState<CallOutcome>('Connected – Discussed');
+  const [outcome, setOutcome] = useState<CallOutcome>('' as CallOutcome);
+  const outcomeRules = useOutcomeRules();
   const [notes, setNotes] = useState('');
   const [durationSeconds, setDurationSeconds] = useState('180');
   const [nextFollowUpDate, setNextFollowUpDate] = useState('');
@@ -45,7 +47,11 @@ export function CallLogModal({ isOpen, onClose, lead, onSuccess }: CallLogModalP
         .catch(() => {});
       setError('');
       if (lead) {
-        setOutcome((lead.pipelineStage as CallOutcome) || 'New Lead');
+        // Start empty so the user consciously picks this call's outcome. (It used to start with the
+        // lead's PIPELINE stage, e.g. "New Lead", which is not an outcome: the dropdown displayed the
+        // first option but submitted "New Lead".)
+        setOutcome('' as CallOutcome);
+        setNotes('');
         setNextFollowUpDate(lead.nextFollowUpDate ? toDatetimeLocalValue(lead.nextFollowUpDate) : '');
       }
     }
@@ -67,19 +73,25 @@ export function CallLogModal({ isOpen, onClose, lead, onSuccess }: CallLogModalP
 
   if (!lead) return null;
 
-  const isFollowUpOutcome =
-    outcome === 'Call Back Later' ||
-    outcome === 'Demo Scheduled' ||
-    outcome === 'Demo Interested' ||
-    outcome === 'Details Requested' ||
-    outcome === 'Demo Completed' ||
-    outcome === 'Decision Pending';
+  const outcomeRule = outcomeRules.getRule(outcome);
+  const isFollowUpOutcome = outcomeRule.requiresDateTime || outcomeRule.requiresNextFollowUp;
+  const outcomeList = Array.from(
+    new Set([
+      ...(outcomeRules.loaded ? outcomeRules.names : [...TELECALLER_CALL_OUTCOMES]),
+      ...customOutcomes,
+    ])
+  ).filter((o) => o && !o.toLowerCase().includes('special inquiry'));
   const isAssignSalesman = outcome === 'Assign to Salesman';
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!lead) return;
     setError('');
+
+    if (!outcome) {
+      setError('Please select the call outcome.');
+      return;
+    }
 
     // Follow-up date validation
     if (isFollowUpOutcome) {
@@ -150,14 +162,10 @@ export function CallLogModal({ isOpen, onClose, lead, onSuccess }: CallLogModalP
             }}
             className="w-full text-xs bg-white border border-slate-300 rounded-xl p-2.5 font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-primary-500/20 focus:border-primary-500"
           >
-            {[
-              ...TELECALLER_CALL_OUTCOMES,
-              ...customOutcomes.filter(
-                (o) =>
-                  !o.toLowerCase().includes('special inquiry') &&
-                  !TELECALLER_CALL_OUTCOMES.includes(o as any)
-              ),
-            ].map((opt) => (
+            <option value="" disabled>
+              -- Select call outcome --
+            </option>
+            {outcomeList.map((opt) => (
               <option key={opt} value={opt}>
                 {opt}
               </option>

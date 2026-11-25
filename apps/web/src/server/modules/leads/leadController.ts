@@ -23,6 +23,7 @@ import { prisma } from '../../config/prisma';
 import { auditLogRepository } from '../../repositories/auditLogRepository';
 import { ForbiddenError, NotFoundError, BadRequestError } from '../../utils/errors';
 import { sendSuccess } from '../../utils/response';
+import { resolveCallOutcome } from '../../utils/outcomes';
 import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc } from '../../utils/timezone';
 import { scheduleFollowUpTask } from '../../services/followUpScheduler';
 
@@ -62,7 +63,8 @@ export async function listLeads(req: Request, res: Response, next: NextFunction)
       salesStage: req.query.salesStage as string | undefined,
       priority: req.query.priority as Priority | undefined,
       leadSource: req.query.leadSource as string | undefined,
-      excludeWebsiteLeads: req.query.excludeWebsiteLeads === 'true' || (!req.query.leadSource && req.query.includeWebsite !== 'true'),
+      // Website leads are normal leads now (no separate module): only excluded when explicitly asked
+      excludeWebsiteLeads: req.query.excludeWebsiteLeads === 'true',
       followUpStatus: req.query.followUpStatus as any,
       kpi: req.query.kpi as string | undefined,
       dateField: req.query.dateField as any,
@@ -543,9 +545,9 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
     let targetOutcome: string | null | undefined = data.lastCallOutcome !== undefined ? data.lastCallOutcome : undefined;
     let targetPipeline: string | undefined = data.pipelineStage;
 
-    // If outcome is provided, normalize it
+    // If outcome is provided, keep configured outcomes exactly; normalize only legacy names
     if (targetOutcome) {
-      targetOutcome = normalizeCallOutcome(targetOutcome);
+      targetOutcome = await resolveCallOutcome(targetOutcome);
     }
 
     // Pipeline status must stay as selected/current; do not automatically overwrite when selecting call outcome

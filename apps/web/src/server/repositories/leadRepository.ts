@@ -281,13 +281,24 @@ export class LeadRepository {
         } else {
           where.OR = closedWonConditions;
         }
+      } else if (normStage.toUpperCase() === 'LOST') {
+        const lostConditions = [
+          { AND: [{ pipelineStage: 'Closed' }, { lastCallOutcome: { in: ['Not Interested', 'Wrong Number'] } }] },
+          { salesStage: 'LOST' },
+          { lostReason: { not: null } },
+        ];
+        where.AND = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+        where.AND.push({ OR: lostConditions });
       } else {
         where.pipelineStage = options.pipelineStage;
         // Closed Won leads should NEVER show up in any running pipeline stage!
         where.AND = where.AND || [];
+        // NOTE: `salesStage: { not: 'CONVERTED' }` alone also drops rows where salesStage is NULL
+        // (SQL NULL <> 'X' is not true). That made every stage filter in the admin table return
+        // only leads that already had a sales stage, i.e. an almost empty table.
         where.AND.push({
           pipelineStage: { notIn: ['Closed Won', 'CONVERTED'] },
-          salesStage: { not: 'CONVERTED' },
+          OR: [{ salesStage: null }, { salesStage: { not: 'CONVERTED' } }],
           convertedAt: null,
         });
       }
@@ -344,13 +355,15 @@ export class LeadRepository {
         { email: { contains: q } },
         { id: { contains: q } },
         { serviceProduct: { contains: q } },
+        { alternatePhone: { contains: q } },
       ];
+      // Append (never overwrite) so earlier AND conditions such as the stage guard survive a search
+      where.AND = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
       if (where.OR) {
-        where.AND = [{ OR: where.OR }, { OR: searchConditions }];
+        where.AND.push({ OR: where.OR });
         delete where.OR;
-      } else {
-        where.OR = searchConditions;
       }
+      where.AND.push({ OR: searchConditions });
     }
 
     if (options.followUpStatus) {

@@ -3,6 +3,7 @@ import { logCallSchema, USER_ROLES, normalizeCallOutcome, getSuggestedPipelineFo
 import { leadRepository } from '../../repositories/leadRepository';
 import { callLogRepository } from '../../repositories/callLogRepository';
 import { activityRepository } from '../../repositories/activityRepository';
+import { resolveCallOutcome } from '../../utils/outcomes';
 import { scheduleFollowUpTask } from '../../services/followUpScheduler';
 import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc } from '../../utils/timezone';
 import { assignmentHistoryRepository } from '../../repositories/assignmentHistoryRepository';
@@ -30,7 +31,7 @@ export async function logCall(req: Request, res: Response, next: NextFunction): 
     }
 
     const data = logCallSchema.parse(req.body);
-    const outcome = normalizeCallOutcome(data.outcome);
+    const outcome = (await resolveCallOutcome(data.outcome)) || normalizeCallOutcome(data.outcome);
 
     const matchedOutcome = await prisma.callOutcomeOption.findFirst({
       where: {

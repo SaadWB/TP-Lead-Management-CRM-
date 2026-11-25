@@ -11,7 +11,7 @@ import { csrfProtection } from './middleware/csrf';
 
 // Module routes
 import authRoutes from './modules/auth/authRoutes';
-import userRoutes from './modules/users/userRoutes'
+import userRoutes from './modules/users/userRoutes';
 import leadRoutes from './modules/leads/leadRoutes';
 import assignmentRoutes from './modules/assignments/assignmentRoutes';
 import callRoutes from './modules/calls/callRoutes';
@@ -55,7 +55,7 @@ export function createApp(): Application {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    ensureDatabaseSchema().catch(() => { });
+    ensureDatabaseSchema().catch(() => {});
     next();
   });
 

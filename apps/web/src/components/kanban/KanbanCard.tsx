@@ -3,7 +3,8 @@
 import React from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Lead, TELECALLER_KANBAN_COLUMNS } from '@crm/shared';
+import { Lead, TELECALLER_KANBAN_COLUMNS, normalizePipelineStage } from '@crm/shared';
+import { useSWRData } from '@/lib/apiCache';
 import { Phone, Calendar, ArrowRight, UserCheck, Clock, GripVertical } from 'lucide-react';
 import { Badge } from '../ui/Badge';
 import { formatDate, getPriorityColor, getPriorityLabel } from '@/lib/utils';
@@ -15,6 +16,18 @@ interface KanbanCardProps {
 }
 
 export function KanbanCard({ lead, onCardClick, onQuickMove }: KanbanCardProps) {
+  // Stage list comes from admin settings, so custom stages (e.g. "Second Call Attempt") can be
+  // picked here and a lead already in a custom stage shows it instead of falling back to "New Lead".
+  const { data: options } = useSWRData<{ pipelineStages?: { name: string; isActive: boolean; order?: number }[] }>('/options');
+  const currentStage = normalizePipelineStage(lead.pipelineStage);
+  const stageNames = React.useMemo(() => {
+    const configured = (options?.pipelineStages || [])
+      .filter((s) => s.isActive)
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+      .map((s) => s.name);
+    const base = configured.length > 0 ? configured : TELECALLER_KANBAN_COLUMNS.map((c) => c.id);
+    return Array.from(new Set([...base, currentStage])).filter((n) => n !== 'Closed Won' && n.toUpperCase() !== 'CONVERTED');
+  }, [options, currentStage]);
   const {
     attributes,
     listeners,
@@ -77,14 +90,14 @@ export function KanbanCard({ lead, onCardClick, onQuickMove }: KanbanCardProps) 
 
         {/* Quick stage selector menu */}
         <select
-          value={lead.pipelineStage}
+          value={currentStage === 'Closed Won' ? 'CONVERTED' : currentStage}
           onClick={(e) => e.stopPropagation()}
           onChange={(e) => onQuickMove(lead.id, e.target.value)}
           className="text-[10px] font-medium bg-slate-50 border border-slate-200 rounded px-1.5 py-0.5 text-slate-600 focus:outline-none focus:ring-1 focus:ring-sky-500 cursor-pointer"
         >
-          {TELECALLER_KANBAN_COLUMNS.map((col) => (
-            <option key={col.id} value={col.id}>
-              {col.title}
+          {stageNames.map((name) => (
+            <option key={name} value={name}>
+              {name}
             </option>
           ))}
           <option value="CONVERTED">Won</option>

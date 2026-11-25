@@ -55,6 +55,7 @@ import {
   toIsoFromDatetimeLocal,
 } from '@/lib/utils';
 import { localDateKey, addDaysToDateKey, dateKeyBounds } from '@/lib/dateUtils';
+import { useOutcomeRules } from '@/lib/outcomeRules';
 import { WhatsAppButton, WhatsAppIcon } from '@/components/leads/WhatsAppButton';
 import { openWhatsAppChat } from '@/lib/whatsapp';
 import { Modal } from '@/components/ui/Modal';
@@ -272,6 +273,9 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
     setTimeout(() => setCopiedPhone(null), 2000);
   };
 
+  // Outcome behaviour configured by the admin (requires date/time, follow-up, closes lead)
+  const outcomeRules = useOutcomeRules();
+
   // User & URL query parameters sync
   const { user } = useAuth();
   const searchParams = useSearchParams();
@@ -425,21 +429,22 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
   }, [customPriorities]);
 
   const allOutcomes = useMemo(() => {
+    // Admin order first (includes custom outcomes like "Second Call Attempt"), then anything else known
+    const base = outcomeRules.loaded ? outcomeRules.names : [...TELECALLER_CALL_OUTCOMES];
     return Array.from(
       new Set([
-        ...TELECALLER_CALL_OUTCOMES,
-        ...customOutcomes.filter(
-          (o) => !TELECALLER_CALL_OUTCOMES.includes(o as any) && o.trim().toLowerCase() !== 'special inquiry'
-        ),
+        ...base,
+        ...customOutcomes.filter((o) => o && o.trim().toLowerCase() !== 'special inquiry'),
       ])
-    );
-  }, [customOutcomes]);
+    ).filter((o) => o.trim().toLowerCase() !== 'special inquiry');
+  }, [customOutcomes, outcomeRules]);
 
   /** Outcome options for one row: legacy values (e.g. "Callback Requested") are normalized, never shown as blank. */
   function outcomeOptionsFor(lead: Lead): { value: string; options: string[] } {
     const raw = lead.lastCallOutcome || '';
+    // Exact configured name wins; only legacy names are mapped through the normalizer
     const norm = raw ? normalizeCallOutcome(raw) : '';
-    const value = norm && allOutcomes.includes(norm) ? norm : raw;
+    const value = allOutcomes.includes(raw) ? raw : norm && allOutcomes.includes(norm) ? norm : raw;
     const options = value && !allOutcomes.includes(value) ? [value, ...allOutcomes] : allOutcomes;
     return { value, options };
   }
@@ -771,11 +776,12 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
 
   // Inline Outcome Change
   async function handleOutcomeChange(lead: Lead, newOutcome: string) {
-    if (!newOutcome || normalizeCallOutcome(lead.lastCallOutcome) === newOutcome) return;
+    if (!newOutcome || lead.lastCallOutcome === newOutcome) return;
     const currentPipeline = lead.pipelineStage;
+    const rule = outcomeRules.getRule(newOutcome);
 
-    // 1. Date & Time required for Call Back Later and Demo Scheduled
-    if (newOutcome === 'Call Back Later' || newOutcome === 'Demo Scheduled') {
+    // 1. Date & Time required (Call Back Later, Demo Scheduled, or any outcome the admin flagged)
+    if (rule.requiresDateTime) {
       setPromptTarget({
         lead,
         newOutcome,
@@ -787,12 +793,14 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
         ? toDatetimeLocalValue(lead.nextFollowUpDate)
         : '';
       setPromptInputDate(existing);
-      setPromptInputNextAction(lead.nextAction || (newOutcome === 'Demo Scheduled' ? 'Conduct software demo' : 'Call back prospect'));
+      setPromptInputNextAction(
+        lead.nextAction || (newOutcome === 'Demo Scheduled' ? 'Conduct software demo' : `Call back (${newOutcome})`)
+      );
       return;
     }
 
-    // 2. Follow-up date required for follow-up outcomes
-    if (['Demo Interested', 'Details Requested', 'Demo Completed', 'Decision Pending'].includes(newOutcome)) {
+    // 2. Follow-up date required for follow-up outcomes (built-in or admin flagged)
+    if (rule.requiresNextFollowUp) {
       if (!lead.nextFollowUpDate || new Date(lead.nextFollowUpDate).getTime() < Date.now()) {
         setPromptTarget({
           lead,
@@ -816,7 +824,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
     targetPipeline: string,
     extraPayload: { nextFollowUpDate?: string; nextAction?: string; notes?: string } = {}
   ) {
-    const closes = newOutcome === 'Not Interested' || newOutcome === 'Wrong Number' || targetPipeline === 'Closed';
+    const closes = outcomeRules.getRule(newOutcome).closesLead || targetPipeline === 'Closed';
     const updated = await saveLead(
       lead,
       {

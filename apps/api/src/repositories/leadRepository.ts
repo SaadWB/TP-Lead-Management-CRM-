@@ -268,7 +268,40 @@ export class LeadRepository {
     }
 
     if (options.pipelineStage) {
-      where.pipelineStage = options.pipelineStage;
+      const normStage = options.pipelineStage.trim();
+      if (normStage === 'Closed Won' || normStage === 'CONVERTED') {
+        const closedWonConditions = [
+          { pipelineStage: { in: ['Closed Won', 'CONVERTED'] } },
+          { salesStage: 'CONVERTED' },
+          { convertedAt: { not: null } },
+        ];
+        if (where.OR) {
+          where.AND = [{ OR: where.OR }, { OR: closedWonConditions }];
+          delete where.OR;
+        } else {
+          where.OR = closedWonConditions;
+        }
+      } else if (normStage.toUpperCase() === 'LOST') {
+        const lostConditions = [
+          { AND: [{ pipelineStage: 'Closed' }, { lastCallOutcome: { in: ['Not Interested', 'Wrong Number'] } }] },
+          { salesStage: 'LOST' },
+          { lostReason: { not: null } },
+        ];
+        where.AND = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+        where.AND.push({ OR: lostConditions });
+      } else {
+        where.pipelineStage = options.pipelineStage;
+        // Closed Won leads should NEVER show up in any running pipeline stage!
+        where.AND = where.AND || [];
+        // NOTE: `salesStage: { not: 'CONVERTED' }` alone also drops rows where salesStage is NULL
+        // (SQL NULL <> 'X' is not true). That made every stage filter in the admin table return
+        // only leads that already had a sales stage, i.e. an almost empty table.
+        where.AND.push({
+          pipelineStage: { notIn: ['Closed Won', 'CONVERTED'] },
+          OR: [{ salesStage: null }, { salesStage: { not: 'CONVERTED' } }],
+          convertedAt: null,
+        });
+      }
     }
     if (options.lastCallOutcome) {
       where.lastCallOutcome = options.lastCallOutcome;
@@ -322,13 +355,15 @@ export class LeadRepository {
         { email: { contains: q } },
         { id: { contains: q } },
         { serviceProduct: { contains: q } },
+        { alternatePhone: { contains: q } },
       ];
+      // Append (never overwrite) so earlier AND conditions such as the stage guard survive a search
+      where.AND = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
       if (where.OR) {
-        where.AND = [{ OR: where.OR }, { OR: searchConditions }];
+        where.AND.push({ OR: where.OR });
         delete where.OR;
-      } else {
-        where.OR = searchConditions;
       }
+      where.AND.push({ OR: searchConditions });
     }
 
     if (options.followUpStatus) {
@@ -368,14 +403,14 @@ export class LeadRepository {
     // Sorting - default to createdAt asc so table sequence matches sheet order and doesn't shift on update
     const sortField = options.sortBy || 'createdAt';
     const sortDirection = options.sortOrder === 'desc' ? ('desc' as const) : ('asc' as const);
-    let orderBy: any = { createdAt: sortDirection };
+    let orderBy: any = [{ createdAt: sortDirection }, { id: 'asc' }];
 
-    if (sortField === 'createdAt') orderBy = { createdAt: sortDirection };
-    else if (sortField === 'updatedAt') orderBy = { updatedAt: sortDirection };
-    else if (sortField === 'companyName') orderBy = { companyName: sortDirection };
-    else if (sortField === 'priority') orderBy = { priority: sortDirection };
-    else if (sortField === 'nextFollowUpDate') orderBy = { nextFollowUpDate: sortDirection };
-    else orderBy = { createdAt: sortDirection };
+    if (sortField === 'createdAt') orderBy = [{ createdAt: sortDirection }, { id: 'asc' }];
+    else if (sortField === 'updatedAt') orderBy = [{ updatedAt: sortDirection }, { id: 'asc' }];
+    else if (sortField === 'companyName') orderBy = [{ companyName: sortDirection }, { id: 'asc' }];
+    else if (sortField === 'priority') orderBy = [{ priority: sortDirection }, { id: 'asc' }];
+    else if (sortField === 'nextFollowUpDate') orderBy = [{ nextFollowUpDate: sortDirection }, { id: 'asc' }];
+    else orderBy = [{ createdAt: sortDirection }, { id: 'asc' }];
 
     const total = await prisma.lead.count({ where });
     const page = options.page || 1;
