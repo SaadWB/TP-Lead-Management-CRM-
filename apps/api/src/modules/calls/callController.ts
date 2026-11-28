@@ -5,6 +5,7 @@ import { callLogRepository } from '../../repositories/callLogRepository';
 import { activityRepository } from '../../repositories/activityRepository';
 import { resolveCallOutcome } from '../../utils/outcomes';
 import { scheduleFollowUpTask } from '../../services/followUpScheduler';
+import { assertDemoSlotFree, isDemoBooking } from '../../services/demoSlots';
 import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc } from '../../utils/timezone';
 import { assignmentHistoryRepository } from '../../repositories/assignmentHistoryRepository';
 import { userRepository } from '../../repositories/userRepository';
@@ -101,6 +102,9 @@ export async function logCall(req: Request, res: Response, next: NextFunction): 
 
     if (followUpDate) {
       updateLeadData.nextFollowUpDate = followUpDate;
+      if (isDemoBooking({ lastCallOutcome: outcome, salesStage: lead.salesStage, pipelineStage: lead.pipelineStage })) {
+        await assertDemoSlotFree(new Date(followUpDate), lead.id, getTzOffsetMinutes(req));
+      }
     }
     if (data.nextAction) {
       updateLeadData.nextAction = data.nextAction;

@@ -157,10 +157,8 @@ export async function refreshTokenHandler(req: Request, res: Response, next: Nex
       throw new UnauthorizedError('User account not found or deactivated');
     }
 
-    const nowIso = new Date().toISOString();
-    await userRepository.update(user.id, {
-      lastActiveAt: nowIso,
-    });
+    // Non-critical bookkeeping must never fail the refresh
+    userRepository.update(user.id, { lastActiveAt: new Date().toISOString() }).catch(() => {});
 
     const newAccessToken = generateAccessToken({
       id: user.id,
@@ -241,17 +239,21 @@ export async function changePassword(req: Request, res: Response, next: NextFunc
     });
     const refreshToken = await createRefreshToken(req.user.id);
 
+    // Same lifetime and path as login (was a 15-minute cookie without path: users who changed their
+    // password at first login were thrown out shortly afterwards)
     res.cookie('token', token, {
       httpOnly: true,
       secure: config.nodeEnv === 'production',
       sameSite: 'lax',
-      maxAge: 15 * 60 * 1000,
+      path: '/',
+      maxAge: 8 * 60 * 60 * 1000,
     });
 
     res.cookie('refreshToken', refreshToken, {
       httpOnly: true,
       secure: config.nodeEnv === 'production',
       sameSite: 'lax',
+      path: '/',
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 

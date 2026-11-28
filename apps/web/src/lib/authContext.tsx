@@ -65,9 +65,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
     } catch (err: any) {
-      const msg = String(err?.message || '');
-      // Only clear user credentials if the server explicitly rejected the token (401/unauthorized)
-      if (msg.includes('401') || msg.includes('timed out') || msg.includes('invalid') || msg.includes('expired')) {
+      // Only log out when the server REALLY rejected the session (HTTP 401).
+      // The old check matched words in the message: a database "Timed out fetching a connection"
+      // or an "Invalid response" error page logged telecallers out in the middle of their work.
+      if (err?.status === 401) {
         setUser(null);
         api.setToken(null);
         if (typeof window !== 'undefined') {

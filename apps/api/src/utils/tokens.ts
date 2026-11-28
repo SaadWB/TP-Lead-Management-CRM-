@@ -28,26 +28,40 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
+const GRACE_WINDOW_MS = 2 * 60 * 1000;
+
 export async function createRefreshToken(
   userId: string,
-  options?: { ipAddress?: string; userAgent?: string }
+  options?: { ipAddress?: string; userAgent?: string },
+  throwOnFailure = true
 ): Promise<string> {
   const rawToken = crypto.randomBytes(40).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-  // Non-blocking persistent store of refresh token
-  prisma.refreshToken.create({
-    data: {
-      tokenHash,
-      userId,
-      expiresAt,
-      ipAddress: options?.ipAddress || null,
-      userAgent: options?.userAgent ? options.userAgent.substring(0, 255) : null,
-    },
-  }).catch((err) => {
-    console.error('[Tokens] Failed to store refresh token in DB:', (err as Error).message);
-  });
+  // A refresh token that never reached the database silently breaks the session later
+  // (the first refresh fails and the user is logged out), so retry and surface the failure.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await prisma.refreshToken.create({
+        data: {
+          tokenHash,
+          userId,
+          expiresAt,
+          ipAddress: options?.ipAddress || null,
+          userAgent: options?.userAgent ? options.userAgent.substring(0, 255) : null,
+        },
+      });
+      break;
+    } catch (err) {
+      console.error(`[Tokens] Failed to store refresh token (attempt ${attempt}/3):`, (err as Error).message);
+      if (attempt === 3) {
+        if (throwOnFailure) throw err;
+      } else {
+        await new Promise((r) => setTimeout(r, 250 * attempt));
+      }
+    }
+  }
 
   return rawToken;
 }
@@ -73,9 +87,12 @@ export async function rotateRefreshToken(
       const revokedMs = new Date(existing.revokedAt).getTime();
       const timeSinceRevoke = Date.now() - revokedMs;
 
-      if (timeSinceRevoke < 60 * 1000) {
-        // Within 60s grace window: concurrent refresh request, do not revoke session
-        return { newRefreshToken: rawToken, userId: existing.userId };
+      if (timeSinceRevoke < GRACE_WINDOW_MS) {
+        // Concurrent refresh from another tab / parallel request. Re-sending the revoked token
+        // (old behaviour) put a dead token into the cookie; the NEXT refresh then looked like token
+        // theft, revoked every session of the user and logged them out. Issue a fresh token instead.
+        const freshToken = await createRefreshToken(existing.userId, options, true);
+        return { newRefreshToken: freshToken, userId: existing.userId };
       }
 
       console.warn(`[Tokens] Revoked refresh token reused for user ${existing.userId}. Revoking all tokens.`);
@@ -122,8 +139,11 @@ export async function rotateRefreshToken(
 
     return { newRefreshToken: newRawToken, userId: existing.userId };
   } catch (err) {
+    // A database hiccup is NOT an invalid session. Returning null here used to log the user out
+    // whenever MySQL dropped a connection during a refresh. Re-throw so the client gets a 5xx,
+    // keeps its session and simply retries.
     console.error('[Tokens] Error during refresh token rotation:', (err as Error).message);
-    return null;
+    throw err;
   }
 }
 

@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { WhatsAppButton } from '@/components/leads/WhatsAppButton';
 import { useOutcomeRules } from '@/lib/outcomeRules';
+import { DemoSlotPicker } from '@/components/leads/DemoSlotPicker';
 
 const LeadDrawer = dynamic(() => import('@/components/leads/LeadDrawer').then((m) => m.LeadDrawer), {
   ssr: false,
@@ -403,7 +404,7 @@ function AdminLeadsContent() {
     const hasFutureFollowUp = Boolean(
       lead.nextFollowUpDate && new Date(lead.nextFollowUpDate).getTime() > Date.now()
     );
-    if (rule.requiresDateTime || (rule.requiresNextFollowUp && !hasFutureFollowUp)) {
+    if (rule.requiresDateTime || lastCallOutcome === 'Demo Scheduled' || (rule.requiresNextFollowUp && !hasFutureFollowUp)) {
       setOutcomePromptLead({ lead, newOutcome: lastCallOutcome });
       setOutcomePromptDate(hasFutureFollowUp ? toDatetimeLocalValue(lead.nextFollowUpDate!) : '');
       return;
@@ -1731,19 +1732,27 @@ function AdminLeadsContent() {
           onClose={() => setOutcomePromptLead(null)}
           title={`${outcomePromptLead.newOutcome} Details`}
           description={`Set follow-up date and time for ${outcomePromptLead.lead.companyName}`}
-          maxWidth="md"
+          maxWidth={outcomePromptLead.newOutcome === 'Demo Scheduled' ? 'lg' : 'md'}
         >
           <div className="space-y-4">
             <p className="text-xs text-slate-600">
               A follow-up date and time is required when selecting{' '}
               <strong className="text-slate-900">{outcomePromptLead.newOutcome}</strong>.
             </p>
-            <DateTimePicker
-              label="Date & Time (Cannot be in the past)"
-              required
-              value={outcomePromptDate}
-              onChange={(val) => setOutcomePromptDate(val)}
-            />
+            {outcomePromptLead.newOutcome === 'Demo Scheduled' ? (
+              <DemoSlotPicker
+                leadId={outcomePromptLead.lead.id}
+                value={outcomePromptDate || null}
+                onChange={(iso) => setOutcomePromptDate(iso || '')}
+              />
+            ) : (
+              <DateTimePicker
+                label="Date & Time (Cannot be in the past)"
+                required
+                value={outcomePromptDate}
+                onChange={(val) => setOutcomePromptDate(val)}
+              />
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <Button
                 variant="secondary"

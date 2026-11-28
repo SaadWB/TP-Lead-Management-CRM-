@@ -14,8 +14,23 @@ function getApiBase(): string {
   return '';
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const TRANSIENT_STATUS = new Set([502, 503, 504]);
+
+/** Error carrying the HTTP status, so callers can tell "logged out" (401) from "server busy" (503). */
+export class ApiError extends Error {
+  status: number;
+  transient: boolean;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.transient = status === 0 || TRANSIENT_STATUS.has(status);
+  }
+}
+
 class ApiClient {
-  private refreshPromise: Promise<string | null> | null = null;
+  private refreshPromise: Promise<string | 'unauthorized' | 'unavailable'> | null = null;
 
   public getToken(): string | null {
     if (typeof window === 'undefined') return null;
@@ -31,49 +46,56 @@ class ApiClient {
     }
   }
 
-  private async tryRefreshToken(): Promise<string | null> {
+  /** Logs the user out locally (only for a REAL authentication failure). */
+  private clearSession(): void {
+    this.setToken(null);
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('crm_user');
+    }
+  }
+
+  /**
+   * Returns the new access token, 'unauthorized' when the refresh token is really invalid,
+   * or 'unavailable' when the server / database / network had a temporary problem.
+   * Previously ANY failure (a 500 from a dropped DB connection, a network blip, a Vercel
+   * timeout page) wiped the token, which is why telecallers were logged out so often.
+   */
+  private async tryRefreshToken(): Promise<string | 'unauthorized' | 'unavailable'> {
     if (this.refreshPromise) {
       return this.refreshPromise;
     }
 
     this.refreshPromise = (async () => {
-      try {
-        const apiBase = getApiBase();
-        const res = await fetch(`${apiBase}/api/v1/auth/refresh`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-        });
+      const apiBase = getApiBase();
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(`${apiBase}/api/v1/auth/refresh`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+          });
 
-        if (!res.ok) {
-          this.setToken(null);
-          if (typeof window !== 'undefined') {
-            localStorage.removeItem('crm_user');
+          if (res.status === 401 || res.status === 403) {
+            this.clearSession();
+            return 'unauthorized';
           }
-          return null;
-        }
 
-        const data: ApiResponse<{ token: string; refreshToken?: string }> = await res.json();
-        if (data.success && data.data?.token) {
-          this.setToken(data.data.token);
-          return data.data.token;
+          if (res.ok) {
+            const data: ApiResponse<{ token: string; refreshToken?: string }> = await res.json().catch(() => ({} as any));
+            if (data.success && data.data?.token) {
+              this.setToken(data.data.token);
+              return data.data.token;
+            }
+          }
+        } catch {
+          // network error: retry below
         }
-
-        this.setToken(null);
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem('crm_user');
-        }
-        return null;
-      } catch {
-        this.setToken(null);
-        if (typeof window !== 'undefined') {
-          localStorage.removeItem('crm_user');
-        }
-        return null;
-      } finally {
-        this.refreshPromise = null;
+        await sleep(400 * attempt);
       }
-    })();
+      return 'unavailable';
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
 
     return this.refreshPromise;
   }
@@ -105,13 +127,32 @@ class ApiClient {
     const apiBase = getApiBase();
     const url = `${apiBase}/api/v1${cleanEndpoint}`;
 
-    try {
-      const response = await fetch(url, {
-        cache: 'no-store',
-        credentials: 'include',
-        ...options,
-        headers,
-      });
+    const method = (options.method || 'GET').toUpperCase();
+    // Reads are safe to repeat; writes are retried by the caller (see the lead save queue)
+    const maxAttempts = method === 'GET' ? 3 : 1;
+
+    for (let attempt = 1; ; attempt++) {
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          cache: 'no-store',
+          credentials: 'include',
+          ...options,
+          headers,
+        });
+      } catch (networkErr: any) {
+        if (attempt < maxAttempts) {
+          await sleep(400 * attempt);
+          continue;
+        }
+        console.error(`[API Error] ${endpoint}:`, networkErr);
+        throw new ApiError('Network problem: please check your internet connection and try again.', 0);
+      }
+
+      if (TRANSIENT_STATUS.has(response.status) && attempt < maxAttempts) {
+        await sleep(500 * attempt);
+        continue;
+      }
 
       const responseText = await response.text();
       let data: ApiResponse<T>;
@@ -119,9 +160,14 @@ class ApiClient {
         data = responseText ? JSON.parse(responseText) : ({} as ApiResponse<T>);
       } catch {
         if (!response.ok) {
-          throw new Error(`Server returned error (${response.status}): ${responseText.slice(0, 200) || response.statusText}`);
+          throw new ApiError(
+            TRANSIENT_STATUS.has(response.status)
+              ? 'The server is busy right now. Please try again in a moment.'
+              : `Server returned error (${response.status}): ${responseText.slice(0, 200) || response.statusText}`,
+            response.status
+          );
         }
-        throw new Error(`Invalid response format from server: ${responseText.slice(0, 100)}`);
+        throw new ApiError(`Unexpected response from server: ${responseText.slice(0, 100)}`, response.status);
       }
 
       if (!response.ok) {
@@ -132,23 +178,24 @@ class ApiClient {
 
         // Transparent auto-refresh on 401 for active user sessions
         if (response.status === 401 && !isAuthRoute && !isRetry) {
-          const newToken = await this.tryRefreshToken();
-          if (newToken) {
+          const refreshed = await this.tryRefreshToken();
+          if (refreshed !== 'unauthorized' && refreshed !== 'unavailable') {
             return this.request<T>(endpoint, options, true);
+          }
+          if (refreshed === 'unavailable') {
+            // Keep the session: the server could not be reached right now
+            throw new ApiError('Connection problem while renewing your session. Please try again.', 503);
           }
         }
 
-        if (response.status === 401 && typeof window !== 'undefined') {
-          this.setToken(null);
-          localStorage.removeItem('crm_user');
+        if (response.status === 401 && !isAuthRoute && typeof window !== 'undefined') {
+          this.clearSession();
         }
-        throw new Error(data?.message || `Request failed with status ${response.status}`);
+        console.error(`[API Error] ${endpoint}:`, data?.message || response.status);
+        throw new ApiError(data?.message || `Request failed with status ${response.status}`, response.status);
       }
 
       return data;
-    } catch (err: any) {
-      console.error(`[API Error] ${endpoint}:`, err);
-      throw err;
     }
   }
 

@@ -47,3 +47,10 @@ export class TooManyRequestsError extends AppError {
     super(message, 429);
   }
 }
+
+export class ConflictError extends AppError {
+  constructor(message = 'Conflict', errors?: any) {
+    super(message, 409, errors);
+    this.name = 'ConflictError';
+  }
+}

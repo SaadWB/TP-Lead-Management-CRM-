@@ -6,9 +6,33 @@ const globalForPrisma = globalThis as unknown as {
   _retryMiddlewareInstalled?: boolean;
 };
 
+/**
+ * On Vercel every warm function instance has its own pool. Without an explicit limit Prisma opens
+ * (2 x CPUs + 1) connections per instance, so a burst of status updates from several telecallers
+ * spins up many instances and exceeds MySQL's max_connections ("Too many connections" / dropped
+ * connections). Cap the pool per instance and wait a little longer for a free connection, unless
+ * DATABASE_URL already sets these values.
+ */
+function buildDatasourceUrl(): string | undefined {
+  const raw = process.env.DATABASE_URL;
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    if (!url.searchParams.has('connection_limit')) {
+      url.searchParams.set('connection_limit', process.env.DB_CONNECTION_LIMIT || '3');
+    }
+    if (!url.searchParams.has('pool_timeout')) url.searchParams.set('pool_timeout', '20');
+    if (!url.searchParams.has('connect_timeout')) url.searchParams.set('connect_timeout', '15');
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
+
 export const prisma =
   globalForPrisma.prisma ||
   new PrismaClient({
+    datasourceUrl: buildDatasourceUrl(),
     log: process.env.NODE_ENV === 'development' ? ['error', 'warn'] : ['error'],
   });
 
@@ -39,6 +63,7 @@ function isTransientDbError(err: any): boolean {
     msg.includes('Timed out fetching a new connection') ||
     msg.includes('ETIMEDOUT') ||
     msg.includes('ECONNRESET') ||
+    msg.includes('Too many connections') ||
     msg.includes('EPIPE')
   );
 }

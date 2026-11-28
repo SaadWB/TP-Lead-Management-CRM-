@@ -24,8 +24,9 @@ import { auditLogRepository } from '../../repositories/auditLogRepository';
 import { ForbiddenError, NotFoundError, BadRequestError } from '../../utils/errors';
 import { sendSuccess } from '../../utils/response';
 import { resolveCallOutcome } from '../../utils/outcomes';
-import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc } from '../../utils/timezone';
+import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc, isValidDateKey } from '../../utils/timezone';
 import { scheduleFollowUpTask } from '../../services/followUpScheduler';
+import { assertDemoSlotFree, isDemoBooking, getDemoSlotsForDay } from '../../services/demoSlots';
 
 /**
  * Enforces role-based lead isolation.
@@ -253,6 +254,26 @@ export async function updateLead(req: Request, res: Response, next: NextFunction
         } catch (taskErr) {
           console.warn('[updateLead] Task completion notice:', taskErr);
         }
+      }
+    }
+
+    // Rescheduling a demo (or turning a lead into a demo) must not double-book a slot
+    {
+      const finalOutcome = data.lastCallOutcome !== undefined ? data.lastCallOutcome : lead.lastCallOutcome;
+      const finalDate = data.nextFollowUpDate !== undefined ? data.nextFollowUpDate : lead.nextFollowUpDate;
+      const finalStage = data.pipelineStage !== undefined ? data.pipelineStage : lead.pipelineStage;
+      const finalSales = (data as any).salesStage !== undefined ? (data as any).salesStage : lead.salesStage;
+      const dateChanged =
+        data.nextFollowUpDate !== undefined &&
+        (lead.nextFollowUpDate ? new Date(lead.nextFollowUpDate).getTime() : null) !==
+          (data.nextFollowUpDate ? new Date(data.nextFollowUpDate).getTime() : null);
+      const becameDemo = data.lastCallOutcome !== undefined && data.lastCallOutcome !== lead.lastCallOutcome;
+      if (
+        finalDate &&
+        (dateChanged || becameDemo) &&
+        isDemoBooking({ lastCallOutcome: finalOutcome, salesStage: finalSales, pipelineStage: finalStage })
+      ) {
+        await assertDemoSlotFree(new Date(finalDate), lead.id, getTzOffsetMinutes(req));
       }
     }
 
@@ -523,8 +544,12 @@ export async function bulkDeleteLeads(req: Request, res: Response, next: NextFun
   }
 }
 
-export async function updateLeadStage(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
+/**
+ * Core of a pipeline / call-outcome update for ONE lead. Shared by the single update endpoint and
+ * the bulk endpoint so both follow exactly the same rules (access, required dates, demo slots,
+ * follow-up tasks, activity log).
+ */
+export async function performLeadStageUpdate(req: Request, leadId: string, body: any): Promise<{ updated: any; targetPipeline: string | undefined }> {
     const lead = await leadRepository.findById(req.params.id, { includeRelations: false });
     if (!lead) {
       throw new NotFoundError('Lead not found');
@@ -537,7 +562,7 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
 
     assertLeadAccess(req.user, lead);
 
-    const data = updateStageSchema.parse(req.body);
+    const data = updateStageSchema.parse(body);
     const oldStage = lead.pipelineStage;
     const oldOutcome = lead.lastCallOutcome;
 
@@ -581,7 +606,7 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
       targetOutcome !== oldOutcome;
 
     // Dynamic & Fallback Rules for outcome flags:
-    let followUpDate: string | undefined = data.nextFollowUpDate || (data as any).meetingDate || (req.body as any).followUpDate;
+    let followUpDate: string | undefined = data.nextFollowUpDate || (data as any).meetingDate || (body as any)?.followUpDate;
     const outcomeOption = targetOutcome
       ? await prisma.callOutcomeOption.findFirst({ where: { name: targetOutcome } })
       : null;
@@ -623,6 +648,20 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
 
     if (closesLead) {
       followUpDate = undefined;
+    }
+
+    // One demo per slot across the team: block double booking
+    const finalOutcome = targetOutcome !== undefined ? targetOutcome : oldOutcome;
+    if (
+      !closesLead &&
+      followUpDate &&
+      isDemoBooking({ lastCallOutcome: finalOutcome, salesStage: lead.salesStage, pipelineStage: targetPipeline })
+    ) {
+      const demoAt = new Date(followUpDate);
+      const previousAt = lead.nextFollowUpDate ? new Date(lead.nextFollowUpDate).getTime() : null;
+      if (!isNaN(demoAt.getTime()) && previousAt !== demoAt.getTime()) {
+        await assertDemoSlotFree(demoAt, lead.id, getTzOffsetMinutes(req));
+      }
     }
 
 
@@ -777,7 +816,100 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
       console.warn('[updateLeadStage] Activity recording notice:', actErr);
     }
 
+    return { updated, targetPipeline };
+}
+
+export async function updateLeadStage(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const { updated, targetPipeline } = await performLeadStageUpdate(req, req.params.id, req.body);
     sendSuccess(res, updated, `Pipeline updated to ${targetPipeline}`);
+  } catch (error) {
+    next(error);
+  }
+}
+
+/**
+ * POST /leads/bulk-stage  { leadIds: string[], pipelineStage?, lastCallOutcome?, nextFollowUpDate?, nextAction? }
+ * Applies the same status to many leads ONE AFTER ANOTHER on a single connection (firing dozens of
+ * parallel requests from the browser exhausted the DB connection pool, so some updates failed and
+ * the UI reverted them). Each lead succeeds or fails on its own; the response lists both.
+ */
+export async function bulkUpdateLeadStage(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const leadIds: string[] = Array.isArray(req.body?.leadIds)
+      ? Array.from(new Set((req.body.leadIds as unknown[]).filter((id): id is string => typeof id === 'string' && id.length > 0)))
+      : [];
+    if (leadIds.length === 0) throw new BadRequestError('Select at least one lead.');
+    if (leadIds.length > 200) throw new BadRequestError('You can update at most 200 leads at once.');
+
+    const { leadIds: _ignored, ...payload } = req.body || {};
+    if (!payload.pipelineStage && !payload.lastCallOutcome) {
+      throw new BadRequestError('Choose a pipeline stage or call outcome to apply.');
+    }
+    if (payload.lastCallOutcome && normalizeCallOutcome(payload.lastCallOutcome) === 'Demo Scheduled') {
+      throw new BadRequestError('Demos must be booked one lead at a time so each gets its own free slot.');
+    }
+
+    const updated: any[] = [];
+    const failed: { id: string; companyName?: string; message: string }[] = [];
+
+    for (const id of leadIds) {
+      let attempt = 0;
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        attempt++;
+        try {
+          const result = await performLeadStageUpdate(req, id, payload);
+          updated.push(result.updated);
+          break;
+        } catch (err: any) {
+          const transient = /closed the connection|Can't reach database|Timed out fetching|Too many connections|ECONNRESET/i.test(
+            String(err?.message || '')
+          ) || ['P1001', 'P1017', 'P2024'].includes(err?.code);
+          if (transient && attempt < 3) {
+            await new Promise((r) => setTimeout(r, 300 * attempt));
+            continue;
+          }
+          let companyName: string | undefined;
+          try {
+            companyName = (await prisma.lead.findUnique({ where: { id }, select: { companyName: true } }))?.companyName;
+          } catch {
+            /* ignore */
+          }
+          failed.push({
+            id,
+            companyName,
+            message: err?.statusCode ? err.message : 'Database error, please retry this lead.',
+          });
+          break;
+        }
+      }
+    }
+
+    sendSuccess(
+      res,
+      { updated, failed },
+      failed.length === 0
+        ? `${updated.length} lead(s) updated`
+        : `${updated.length} updated, ${failed.length} failed`
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** GET /leads/demo-slots?date=YYYY-MM-DD[&excludeLeadId=] : free / booked demo slots for a day */
+export async function getDemoSlots(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const tz = getTzOffsetMinutes(req);
+    const date = isValidDateKey(req.query.date) ? (req.query.date as string) : localDateKey(new Date(), tz);
+    const result = await getDemoSlotsForDay(
+      date,
+      tz,
+      { id: req.user!.id, isAdmin: req.user!.role === USER_ROLES.SUPER_ADMIN },
+      typeof req.query.excludeLeadId === 'string' ? req.query.excludeLeadId : undefined
+    );
+    sendSuccess(res, result);
   } catch (error) {
     next(error);
   }
@@ -812,6 +944,9 @@ export async function updateSalesStage(req: Request, res: Response, next: NextFu
       const parsedTime = new Date(data.followUpDate).getTime();
       if (isNaN(parsedTime) || parsedTime < Date.now() - 60000) {
         throw new BadRequestError('Date and time cannot be in the past.');
+      }
+      if (newStage === 'DEMO_SCHEDULED') {
+        await assertDemoSlotFree(new Date(data.followUpDate), lead.id, getTzOffsetMinutes(req));
       }
     }
 

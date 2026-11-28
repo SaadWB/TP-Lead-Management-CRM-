@@ -8,6 +8,8 @@ import {
   updateSalesStage,
   updateLeadPriority,
   bulkUpdatePriority,
+  bulkUpdateLeadStage,
+  getDemoSlots,
   deleteLead,
   bulkDeleteLeads,
   checkDuplicates,
@@ -27,6 +29,8 @@ router.get('/', listLeads);
 router.get('/custom-options', getCustomOptions);
 router.post('/custom-options', requireRole([USER_ROLES.SUPER_ADMIN]), addCustomOption);
 router.get('/check-duplicate', checkDuplicates);
+router.get('/demo-slots', getDemoSlots);
+router.post('/bulk-stage', requireRole([USER_ROLES.SUPER_ADMIN, USER_ROLES.TELECALLER]), bulkUpdateLeadStage);
 router.get('/:id', getLeadById);
 router.post('/', requireRole([USER_ROLES.SUPER_ADMIN]), createLead);
 router.patch('/:id', updateLead);

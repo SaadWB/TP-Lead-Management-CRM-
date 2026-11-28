@@ -37,7 +37,7 @@ export function errorHandler(
       userMsg = 'Database relation error: The referenced record or user was not found.';
     } else if (pCode === 'P2025') {
       userMsg = 'The requested database record was not found.';
-    } else if (pCode === 'P1017' || pCode === 'P1001' || pCode === 'P1008' || pCode === 'P2024' || err.message?.includes('closed the connection')) {
+    } else if (pCode === 'P1017' || pCode === 'P1001' || pCode === 'P1008' || pCode === 'P2024' || /closed the connection|Can't reach database|Timed out fetching|Too many connections/i.test(err.message || '')) {
       userMsg = 'Database connection was temporarily lost. Please try again.';
     } else if (pCode === 'P2000') {
       userMsg = 'The text provided is too long for one of the fields.';
@@ -46,7 +46,11 @@ export function errorHandler(
     } else if (err.message && process.env.NODE_ENV !== 'production') {
       userMsg = `Database Error: ${err.message}`;
     }
-    sendError(res, userMsg, 500);
+    // Connection problems are temporary: 503 tells the browser to retry instead of giving up
+    const transient =
+      pCode === 'P1017' || pCode === 'P1001' || pCode === 'P1008' || pCode === 'P2024' ||
+      /closed the connection|Can't reach database|Timed out fetching|Too many connections|ECONNRESET|ETIMEDOUT/i.test(err.message || '');
+    sendError(res, userMsg, transient ? 503 : 500);
     return;
   }
 
