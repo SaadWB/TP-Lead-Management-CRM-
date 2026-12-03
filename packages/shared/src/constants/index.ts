@@ -219,6 +219,19 @@ export function isRunningPipelineStage(stage: string | null | undefined): boolea
  */
 export const NOT_CONNECTED_OUTCOMES = ['No Answer', 'Busy', 'Call Cut', 'Wrong Number'] as const;
 
+/**
+ * True for any outcome that BOOKS a demo, whatever the admin named it:
+ * "Demo Scheduled", "Demo Schedule", "Schedule Demo", "Demo Booked", "Demo Fixed", "Demo Confirmed"...
+ * ("Demo Interested" / "Demo Completed" / "Demo Requested" are NOT bookings.)
+ */
+export function isDemoBookingOutcome(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const v = String(raw).toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!v.includes('demo')) return false;
+  if (/(interest|complet|done|request|cancel|reschedule request|not )/.test(v)) return false;
+  return /(schedul|book|fix|confirm|slot)/.test(v);
+}
+
 /** Classifies a call outcome for performance tracking. */
 export function getOutcomeConnection(
   raw: string | null | undefined

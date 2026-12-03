@@ -27,7 +27,7 @@ import {
   Loader2,
   Copy,
 } from 'lucide-react';
-import { Lead, TELECALLER_KANBAN_COLUMNS, Priority, PRIORITIES, SalesStage, SALES_STAGE_OPTIONS, type User, normalizePipelineStage } from '@crm/shared';
+import { Lead, TELECALLER_KANBAN_COLUMNS, Priority, PRIORITIES, SalesStage, SALES_STAGE_OPTIONS, type User, normalizePipelineStage, isDemoBookingOutcome } from '@crm/shared';
 import { api } from '@/lib/apiClient';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
@@ -185,9 +185,9 @@ export function LeadDrawer({
 
   async function handleOutcomeChange(newOutcome: string) {
     if (!lead) return;
-    if (newOutcome === 'Demo Scheduled' && newOutcome !== lead.lastCallOutcome) {
+    if (isDemoBookingOutcome(newOutcome) && newOutcome !== lead.lastCallOutcome) {
       // Only the demo calendar popup; the outcome is saved when a free slot is booked
-      setScheduleTargetStage('Demo Scheduled');
+      setScheduleTargetStage(newOutcome);
       setShowScheduleModal(true);
       return;
     }

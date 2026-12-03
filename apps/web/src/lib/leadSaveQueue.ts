@@ -14,7 +14,7 @@
  *  - one status summary is published: "Saving 3…", "5 changes saved", "4 saved, 1 failed".
  */
 
-const MAX_CONCURRENT = 2;
+const MAX_CONCURRENT = 3;
 const MAX_ATTEMPTS = 3;
 
 export interface SaveFailure {

@@ -8,6 +8,7 @@ import {
   isLeadOutOfQueue,
   normalizeCallOutcome,
   normalizePipelineStage,
+  isDemoBookingOutcome,
 } from '@crm/shared';
 import { prisma } from '../../config/prisma';
 import { sendSuccess } from '../../utils/response';
@@ -122,7 +123,7 @@ export function computeDay(
   for (const ev of dayEvents) {
     if (ev.followUpSet) scheduled.add(ev.leadId);
     if (ev.closed) closed.add(ev.leadId);
-    if (ev.outcome === 'Demo Scheduled') demos.add(ev.leadId);
+    if (isDemoBookingOutcome(ev.outcome)) demos.add(ev.leadId);
     if (!ev.isTouch) continue;
     day.totalCalls++;
     const list = worked.get(ev.leadId) || [];
@@ -326,7 +327,7 @@ export async function getMyDay(req: Request, res: Response, next: NextFunction):
       .filter((l) => l.lastCallOutcome && !l.nextFollowUpDate)
       .sort(byPriorityThenNewest);
     const isDemo = (l: any) =>
-      normalizeCallOutcome(l.lastCallOutcome) === 'Demo Scheduled' || normalizePipelineStage(l.pipelineStage) === 'Demo';
+      isDemoBookingOutcome(l.lastCallOutcome) || normalizePipelineStage(l.pipelineStage) === 'Demo';
     const demosToday = dueToday.filter(isDemo);
     const hotLeads = running.filter((l) => l.priority === 'HIGH' || l.priority === 'URGENT');
 

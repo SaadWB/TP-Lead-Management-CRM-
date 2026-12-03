@@ -6,6 +6,7 @@ exports.normalizeCallOutcome = normalizeCallOutcome;
 exports.normalizePipelineStage = normalizePipelineStage;
 exports.isLeadClosedWon = isLeadClosedWon;
 exports.isRunningPipelineStage = isRunningPipelineStage;
+exports.isDemoBookingOutcome = isDemoBookingOutcome;
 exports.getOutcomeConnection = getOutcomeConnection;
 exports.isLeadOutOfQueue = isLeadOutOfQueue;
 exports.USER_ROLES = {
@@ -225,6 +226,21 @@ function isRunningPipelineStage(stage) {
  * (the prospect picked up and a conversation happened, even if negative).
  */
 exports.NOT_CONNECTED_OUTCOMES = ['No Answer', 'Busy', 'Call Cut', 'Wrong Number'];
+/**
+ * True for any outcome that BOOKS a demo, whatever the admin named it:
+ * "Demo Scheduled", "Demo Schedule", "Schedule Demo", "Demo Booked", "Demo Fixed", "Demo Confirmed"...
+ * ("Demo Interested" / "Demo Completed" / "Demo Requested" are NOT bookings.)
+ */
+function isDemoBookingOutcome(raw) {
+    if (!raw)
+        return false;
+    const v = String(raw).toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!v.includes('demo'))
+        return false;
+    if (/(interest|complet|done|request|cancel|reschedule request|not )/.test(v))
+        return false;
+    return /(schedul|book|fix|confirm|slot)/.test(v);
+}
 /** Classifies a call outcome for performance tracking. */
 function getOutcomeConnection(raw) {
     if (!raw)

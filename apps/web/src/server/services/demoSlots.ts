@@ -1,4 +1,4 @@
-import { normalizeCallOutcome, normalizePipelineStage } from '@crm/shared';
+import { normalizePipelineStage, isDemoBookingOutcome } from '@crm/shared';
 import { prisma } from '../config/prisma';
 import { ConflictError } from '../utils/errors';
 import { localDateTimeToUtc, localDateKey, localTimeHHmm } from '../utils/timezone';
@@ -13,7 +13,6 @@ export const DEMO_STEP_MINUTES = 30;
 const DEMO_FIRST_SLOT = process.env.DEMO_FIRST_SLOT || '09:00';
 const DEMO_LAST_SLOT = process.env.DEMO_LAST_SLOT || '20:00';
 
-const DEMO_OUTCOME = 'Demo Scheduled';
 
 export interface BookedDemo {
   leadId: string;
@@ -31,7 +30,7 @@ export function isDemoBooking(lead: {
 }): boolean {
   const stage = normalizePipelineStage(lead.pipelineStage);
   if (stage === 'Closed' || stage === 'Closed Won') return false;
-  return normalizeCallOutcome(lead.lastCallOutcome) === DEMO_OUTCOME || lead.salesStage === 'DEMO_SCHEDULED';
+  return isDemoBookingOutcome(lead.lastCallOutcome) || lead.salesStage === 'DEMO_SCHEDULED';
 }
 
 /** All open demo bookings whose start time lies in [from, to]. */
@@ -43,7 +42,8 @@ export async function findBookedDemos(from: Date, to: Date, excludeLeadId?: stri
       convertedAt: null,
       nextFollowUpDate: { gte: from, lte: to },
       ...(excludeLeadId ? { id: { not: excludeLeadId } } : {}),
-      OR: [{ lastCallOutcome: { in: [DEMO_OUTCOME, 'Demo Requested', 'Demo Booked'] } }, { salesStage: 'DEMO_SCHEDULED' }],
+      // any outcome mentioning 'demo'; isDemoBooking() below keeps only real bookings
+      OR: [{ lastCallOutcome: { contains: 'demo' } }, { salesStage: 'DEMO_SCHEDULED' }],
     },
     select: {
       id: true,

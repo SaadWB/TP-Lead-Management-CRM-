@@ -5,7 +5,7 @@ import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { Select } from '../ui/Select';
 import { Input } from '../ui/Input';
-import { CALL_OUTCOMES, CallOutcome, TELECALLER_CALL_OUTCOMES, Lead, User } from '@crm/shared';
+import { CALL_OUTCOMES, CallOutcome, TELECALLER_CALL_OUTCOMES, Lead, User, isDemoBookingOutcome } from '@crm/shared';
 import { api } from '@/lib/apiClient';
 import { PhoneCall, Calendar, UserCheck, Clock } from 'lucide-react';
 import { useAuth } from '@/lib/authContext';
@@ -215,7 +215,7 @@ export function CallLogModal({ isOpen, onClose, lead, onSuccess }: CallLogModalP
         {/* Required Date & Time Picker for Callback Requested and Demo Requested */}
         {isFollowUpOutcome && (
           <div className="p-3.5 bg-sky-50/70 rounded-xl border border-sky-200/80 space-y-2 animate-fade-in">
-            {outcome === 'Demo Scheduled' ? (
+            {isDemoBookingOutcome(outcome) ? (
               <DemoSlotPicker
                 key={lead.id}
                 leadId={lead.id}

@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { WhatsAppButton } from '@/components/leads/WhatsAppButton';
 import { useOutcomeRules } from '@/lib/outcomeRules';
+import { isDemoBookingOutcome } from '@crm/shared';
 import { DemoSlotPicker } from '@/components/leads/DemoSlotPicker';
 
 const LeadDrawer = dynamic(() => import('@/components/leads/LeadDrawer').then((m) => m.LeadDrawer), {
@@ -404,7 +405,7 @@ function AdminLeadsContent() {
     const hasFutureFollowUp = Boolean(
       lead.nextFollowUpDate && new Date(lead.nextFollowUpDate).getTime() > Date.now()
     );
-    if (rule.requiresDateTime || lastCallOutcome === 'Demo Scheduled' || (rule.requiresNextFollowUp && !hasFutureFollowUp)) {
+    if (rule.requiresDateTime || isDemoBookingOutcome(lastCallOutcome) || (rule.requiresNextFollowUp && !hasFutureFollowUp)) {
       setOutcomePromptLead({ lead, newOutcome: lastCallOutcome });
       setOutcomePromptDate(hasFutureFollowUp ? toDatetimeLocalValue(lead.nextFollowUpDate!) : '');
       return;
@@ -1730,18 +1731,18 @@ function AdminLeadsContent() {
         <Modal
           isOpen={true}
           onClose={() => setOutcomePromptLead(null)}
-          title={outcomePromptLead.newOutcome === 'Demo Scheduled' ? `Schedule Demo: ${outcomePromptLead.lead.companyName}` : `${outcomePromptLead.newOutcome} Details`}
-          description={outcomePromptLead.newOutcome === 'Demo Scheduled' ? 'Pick a free demo slot.' : `Set follow-up date and time for ${outcomePromptLead.lead.companyName}`}
-          maxWidth={outcomePromptLead.newOutcome === 'Demo Scheduled' ? 'lg' : 'md'}
+          title={isDemoBookingOutcome(outcomePromptLead.newOutcome) ? `Schedule Demo: ${outcomePromptLead.lead.companyName}` : `${outcomePromptLead.newOutcome} Details`}
+          description={isDemoBookingOutcome(outcomePromptLead.newOutcome) ? 'Pick a free demo slot.' : `Set follow-up date and time for ${outcomePromptLead.lead.companyName}`}
+          maxWidth={isDemoBookingOutcome(outcomePromptLead.newOutcome) ? 'lg' : 'md'}
         >
           <div className="space-y-4">
-            {outcomePromptLead.newOutcome !== 'Demo Scheduled' && (
+            {!isDemoBookingOutcome(outcomePromptLead.newOutcome) && (
               <p className="text-xs text-slate-600">
                 A follow-up date and time is required when selecting{' '}
                 <strong className="text-slate-900">{outcomePromptLead.newOutcome}</strong>.
               </p>
             )}
-            {outcomePromptLead.newOutcome === 'Demo Scheduled' ? (
+            {isDemoBookingOutcome(outcomePromptLead.newOutcome) ? (
               <DemoSlotPicker
                 leadId={outcomePromptLead.lead.id}
                 value={outcomePromptDate || null}

@@ -13,6 +13,7 @@ import {
   normalizePipelineStage,
   getSuggestedPipelineForOutcome,
   TELECALLER_CALL_OUTCOMES,
+  isDemoBookingOutcome,
 } from '@crm/shared';
 import { leadRepository, LeadFilterOptions } from '../../repositories/leadRepository';
 import { userRepository, areUserIdsEquivalent } from '../../repositories/userRepository';
@@ -750,7 +751,7 @@ export async function performLeadStageUpdate(req: Request, leadId: string, body:
           assignedUserId: req.user!.id,
           followUpIso: followUpDate,
           taskType:
-            targetOutcome === 'Demo Scheduled' || targetOutcome === 'Demo Interested' || targetPipeline === 'Demo'
+            isDemoBookingOutcome(targetOutcome) || targetOutcome === 'Demo Interested' || targetPipeline === 'Demo'
               ? 'DEMO'
               : 'CALL',
           notes: data.notes || `Scheduled follow-up for ${targetOutcome || targetPipeline}`,

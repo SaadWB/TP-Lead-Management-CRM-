@@ -95,6 +95,12 @@ export declare function isRunningPipelineStage(stage: string | null | undefined)
  * (the prospect picked up and a conversation happened, even if negative).
  */
 export declare const NOT_CONNECTED_OUTCOMES: readonly ["No Answer", "Busy", "Call Cut", "Wrong Number"];
+/**
+ * True for any outcome that BOOKS a demo, whatever the admin named it:
+ * "Demo Scheduled", "Demo Schedule", "Schedule Demo", "Demo Booked", "Demo Fixed", "Demo Confirmed"...
+ * ("Demo Interested" / "Demo Completed" / "Demo Requested" are NOT bookings.)
+ */
+export declare function isDemoBookingOutcome(raw: string | null | undefined): boolean;
 /** Classifies a call outcome for performance tracking. */
 export declare function getOutcomeConnection(raw: string | null | undefined): 'CONNECTED' | 'NOT_CONNECTED' | 'UNKNOWN';
 /** True when a lead is no longer in the running follow-up queue (closed, won, dead outcome). */

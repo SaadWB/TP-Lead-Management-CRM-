@@ -13,6 +13,7 @@ import {
   Priority,
   isLeadClosedWon,
   isLeadOutOfQueue,
+  isDemoBookingOutcome,
 } from '@crm/shared';
 import { api } from '@/lib/apiClient';
 import {
@@ -181,7 +182,7 @@ const DEMO_OUTCOME = 'Demo Scheduled';
 /** Lead holds a booked demo (outcome Demo Scheduled / sales stage DEMO_SCHEDULED) that is still ahead or today. */
 function isUpcomingDemo(lead: Lead, nowMs: number): boolean {
   if (!lead.nextFollowUpDate || isLeadOutOfQueue(lead)) return false;
-  const booked = normalizeCallOutcome(lead.lastCallOutcome) === DEMO_OUTCOME || lead.salesStage === 'DEMO_SCHEDULED';
+  const booked = isDemoBookingOutcome(lead.lastCallOutcome) || lead.salesStage === 'DEMO_SCHEDULED';
   if (!booked) return false;
   const t = new Date(lead.nextFollowUpDate).getTime();
   // keep today's demos visible all day, even after their start time
@@ -309,6 +310,8 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
 
   // Outcome behaviour configured by the admin (requires date/time, follow-up, closes lead)
   const outcomeRules = useOutcomeRules();
+  // The admin may call it "Demo Scheduled", "Demo Schedule", "Demo Booked"...: use their name
+  const demoOutcomeName = outcomeRules.names.find((n) => isDemoBookingOutcome(n)) || DEMO_OUTCOME;
 
   // User & URL query parameters sync
   const { user } = useAuth();
@@ -919,7 +922,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
     if (normalizePipelineStage(lead.pipelineStage) === newStage || lead.pipelineStage === newStage) return;
     // Moving to Demo = scheduling a demo: pick a free slot (prevents double booking)
     if (newStage === 'Demo' && !isUpcomingDemo(lead, Date.now())) {
-      setPromptTarget({ lead, newOutcome: DEMO_OUTCOME, suggestedPipeline: 'Demo', type: 'DATE_TIME' });
+      setPromptTarget({ lead, newOutcome: demoOutcomeName, suggestedPipeline: 'Demo', type: 'DATE_TIME' });
       setPromptInputDate('');
       setPromptInputNextAction(lead.nextAction || 'Conduct software demo');
       return;
@@ -948,13 +951,13 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
     const rule = outcomeRules.getRule(newOutcome);
 
     // 1. Date & Time required (Call Back Later, Demo Scheduled, or any outcome the admin flagged)
-    if (rule.requiresDateTime || newOutcome === DEMO_OUTCOME) {
+    if (rule.requiresDateTime || isDemoBookingOutcome(newOutcome)) {
       setPromptTarget({
         lead,
         newOutcome,
         // A booked demo moves the lead into the Demo stage so it shows in the Demo tab
         suggestedPipeline:
-          newOutcome === DEMO_OUTCOME && !['Demo', 'Closed', 'Closed Won'].includes(normalizePipelineStage(currentPipeline))
+          isDemoBookingOutcome(newOutcome) && !['Demo', 'Closed', 'Closed Won'].includes(normalizePipelineStage(currentPipeline))
             ? 'Demo'
             : currentPipeline,
         type: 'DATE_TIME',
@@ -965,7 +968,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
         : '';
       setPromptInputDate(existing);
       setPromptInputNextAction(
-        lead.nextAction || (newOutcome === 'Demo Scheduled' ? 'Conduct software demo' : `Call back (${newOutcome})`)
+        lead.nextAction || (isDemoBookingOutcome(newOutcome) ? 'Conduct software demo' : `Call back (${newOutcome})`)
       );
       return;
     }
@@ -1657,7 +1660,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
             >
               <option value="">Outcome: keep</option>
               {allOutcomes
-                .filter((o) => o !== DEMO_OUTCOME)
+                .filter((o) => !isDemoBookingOutcome(o))
                 .map((o) => (
                   <option key={o} value={o}>
                     {o}
@@ -2472,7 +2475,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
         {/* Required Outcome Prompt Modal */}
         {promptTarget && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-fade-in">
-            <div className={`bg-white rounded-2xl shadow-soft-2xl border border-slate-200 w-full ${promptTarget.newOutcome === DEMO_OUTCOME ? 'max-w-xl' : 'max-w-md'} p-6 space-y-4 max-h-[92vh] overflow-y-auto`}>
+            <div className={`bg-white rounded-2xl shadow-soft-2xl border border-slate-200 w-full ${isDemoBookingOutcome(promptTarget.newOutcome) ? 'max-w-xl' : 'max-w-md'} p-6 space-y-4 max-h-[92vh] overflow-y-auto`}>
               <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-lg bg-sky-100 text-sky-700 flex items-center justify-center">
@@ -2482,7 +2485,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                     <h3 className="font-bold text-sm text-slate-900">
                       {promptTarget.type === 'CLOSE_REASON'
                         ? 'Closing Reason Required'
-                        : promptTarget.newOutcome === DEMO_OUTCOME
+                        : isDemoBookingOutcome(promptTarget.newOutcome)
                           ? 'Schedule Demo'
                           : `${promptTarget.newOutcome} Details`}
                     </h3>
@@ -2513,7 +2516,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {promptTarget.newOutcome === DEMO_OUTCOME ? (
+                  {isDemoBookingOutcome(promptTarget.newOutcome) ? (
                     // Demo: the calendar is the whole popup (no extra fields)
                     <DemoSlotPicker
                       leadId={promptTarget.lead.id}
@@ -2535,7 +2538,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                       />
                     </>
                   )}
-                  {promptTarget.newOutcome !== DEMO_OUTCOME && (
+                  {!isDemoBookingOutcome(promptTarget.newOutcome) && (
                   <div>
                     <label className="text-[11px] font-bold text-slate-700 block mb-1">
                       Next Action Description (Recommended)
@@ -2566,7 +2569,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                   disabled={promptTarget.type !== 'CLOSE_REASON' && !promptInputDate}
                   className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-soft-sm cursor-pointer"
                 >
-                  {promptTarget.newOutcome === DEMO_OUTCOME ? 'Book Demo Slot' : 'Confirm & Save'}
+                  {isDemoBookingOutcome(promptTarget.newOutcome) ? 'Book Demo Slot' : 'Confirm & Save'}
                 </button>
               </div>
             </div>

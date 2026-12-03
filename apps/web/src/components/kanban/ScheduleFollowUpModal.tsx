@@ -10,6 +10,8 @@ import { Calendar, Clock, AlertCircle } from 'lucide-react';
 import { toDatetimeLocalValue, toIsoFromDatetimeLocal, getMinDatetimeLocal } from '@/lib/utils';
 import { DateTimePicker } from '../leads/DateTimePicker';
 import { DemoSlotPicker } from '../leads/DemoSlotPicker';
+import { useOutcomeRules } from '@/lib/outcomeRules';
+import { isDemoBookingOutcome } from '@crm/shared';
 
 interface ScheduleFollowUpModalProps {
   isOpen: boolean;
@@ -26,6 +28,7 @@ export function ScheduleFollowUpModal({
   targetStage,
   onSuccess,
 }: ScheduleFollowUpModalProps) {
+  const outcomeRules = useOutcomeRules();
   const [meetingDate, setMeetingDate] = useState('');
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(false);
@@ -45,6 +48,10 @@ export function ScheduleFollowUpModal({
   // Any demo target (Demo stage, "Demo Requested", "Demo Scheduled") books a demo slot:
   // the popup then shows ONLY the demo calendar.
   const isDemo = /demo/i.test(targetStage);
+  // Save under the admin's own demo outcome name ("Demo Scheduled", "Demo Schedule", ...)
+  const demoOutcomeName = isDemoBookingOutcome(targetStage)
+    ? targetStage
+    : outcomeRules.names.find((n) => isDemoBookingOutcome(n)) || 'Demo Scheduled';
   const nowString = getMinDatetimeLocal();
 
   async function handleSubmit(e: React.FormEvent) {
@@ -69,7 +76,7 @@ export function ScheduleFollowUpModal({
       const res = await api.post<Lead>(
         `/leads/${lead.id}/stage`,
         isDemo
-          ? { pipelineStage: 'Demo', lastCallOutcome: 'Demo Scheduled', meetingDate: iso, nextFollowUpDate: iso }
+          ? { pipelineStage: 'Demo', lastCallOutcome: demoOutcomeName, meetingDate: iso, nextFollowUpDate: iso }
           : {
               pipelineStage: targetStage,
               meetingDate: iso,
