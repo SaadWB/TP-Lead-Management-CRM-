@@ -1730,15 +1730,17 @@ function AdminLeadsContent() {
         <Modal
           isOpen={true}
           onClose={() => setOutcomePromptLead(null)}
-          title={`${outcomePromptLead.newOutcome} Details`}
-          description={`Set follow-up date and time for ${outcomePromptLead.lead.companyName}`}
+          title={outcomePromptLead.newOutcome === 'Demo Scheduled' ? `Schedule Demo: ${outcomePromptLead.lead.companyName}` : `${outcomePromptLead.newOutcome} Details`}
+          description={outcomePromptLead.newOutcome === 'Demo Scheduled' ? 'Pick a free demo slot.' : `Set follow-up date and time for ${outcomePromptLead.lead.companyName}`}
           maxWidth={outcomePromptLead.newOutcome === 'Demo Scheduled' ? 'lg' : 'md'}
         >
           <div className="space-y-4">
-            <p className="text-xs text-slate-600">
-              A follow-up date and time is required when selecting{' '}
-              <strong className="text-slate-900">{outcomePromptLead.newOutcome}</strong>.
-            </p>
+            {outcomePromptLead.newOutcome !== 'Demo Scheduled' && (
+              <p className="text-xs text-slate-600">
+                A follow-up date and time is required when selecting{' '}
+                <strong className="text-slate-900">{outcomePromptLead.newOutcome}</strong>.
+              </p>
+            )}
             {outcomePromptLead.newOutcome === 'Demo Scheduled' ? (
               <DemoSlotPicker
                 leadId={outcomePromptLead.lead.id}

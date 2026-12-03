@@ -80,7 +80,8 @@ export function KanbanBoard({ leads, onLeadsChange, onCardClick, customColumns }
     if (
       targetStage === 'Callback Requested' ||
       targetStage === 'Demo Requested' ||
-      ((targetStage === 'Follow-up' || targetStage === 'Demo') && !lead.nextFollowUpDate)
+      targetStage === 'Demo' ||
+      (targetStage === 'Follow-up' && !lead.nextFollowUpDate)
     ) {
       setFollowUpTarget({ lead, targetStage });
       return;
@@ -132,7 +133,8 @@ export function KanbanBoard({ leads, onLeadsChange, onCardClick, customColumns }
     if (
       newStage === 'Callback Requested' ||
       newStage === 'Demo Requested' ||
-      ((newStage === 'Follow-up' || newStage === 'Demo') && !lead.nextFollowUpDate)
+      newStage === 'Demo' ||
+      (newStage === 'Follow-up' && !lead.nextFollowUpDate)
     ) {
       setFollowUpTarget({ lead, targetStage: newStage });
       return;

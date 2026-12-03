@@ -515,7 +515,7 @@ export class LeadRepository {
     return mapPrismaLeadToShared(created);
   }
 
-  async update(id: string, updateData: Partial<Lead>): Promise<Lead | null> {
+  async update(id: string, updateData: Partial<Lead>, opts?: { slim?: boolean }): Promise<Lead | null> {
     const data: any = {};
     if (updateData.companyName !== undefined) data.companyName = String(updateData.companyName || '').slice(0, 150);
     if (updateData.serviceProduct !== undefined) data.serviceProduct = String(updateData.serviceProduct || '').slice(0, 150);
@@ -587,7 +587,8 @@ export class LeadRepository {
         const updated = await prisma.lead.update({
           where: { id },
           data,
-          include: leadIncludeFull,
+          // Table saves only need the row back; the full history is loaded by the lead drawer
+          include: opts?.slim ? leadIncludeSlim : leadIncludeFull,
         });
         return mapPrismaLeadToShared(updated);
       } catch (err: any) {

@@ -24,7 +24,7 @@ import { auditLogRepository } from '../../repositories/auditLogRepository';
 import { ForbiddenError, NotFoundError, BadRequestError } from '../../utils/errors';
 import { sendSuccess } from '../../utils/response';
 import { resolveCallOutcome } from '../../utils/outcomes';
-import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc, isValidDateKey } from '../../utils/timezone';
+import { getTzOffsetMinutes, localDateKey, addDaysToKey, localDateTimeToUtc, isValidDateKey, localTimeHHmm } from '../../utils/timezone';
 import { scheduleFollowUpTask } from '../../services/followUpScheduler';
 import { assertDemoSlotFree, isDemoBooking, getDemoSlotsForDay } from '../../services/demoSlots';
 
@@ -550,7 +550,9 @@ export async function bulkDeleteLeads(req: Request, res: Response, next: NextFun
  * follow-up tasks, activity log).
  */
 export async function performLeadStageUpdate(req: Request, leadId: string, body: any): Promise<{ updated: any; targetPipeline: string | undefined }> {
-    const lead = await leadRepository.findById(req.params.id, { includeRelations: false });
+    // ?view=table: the caller only needs the row, so skip returning the full history
+    const slim = req.query?.view === 'table';
+    const lead = await leadRepository.findById(leadId, { includeRelations: false });
     if (!lead) {
       throw new NotFoundError('Lead not found');
     }
@@ -787,7 +789,7 @@ export async function performLeadStageUpdate(req: Request, leadId: string, body:
       updatePayload.lostNotes = data.lostNotes || null;
     }
 
-    const updated = await leadRepository.update(lead.id, updatePayload);
+    const updated = await leadRepository.update(lead.id, updatePayload, { slim });
 
     // Record stage transition activity (safely wrapped so activity failures never block status updates)
     try {
@@ -830,68 +832,247 @@ export async function updateLeadStage(req: Request, res: Response, next: NextFun
 
 /**
  * POST /leads/bulk-stage  { leadIds: string[], pipelineStage?, lastCallOutcome?, nextFollowUpDate?, nextAction? }
- * Applies the same status to many leads ONE AFTER ANOTHER on a single connection (firing dozens of
- * parallel requests from the browser exhausted the DB connection pool, so some updates failed and
- * the UI reverted them). Each lead succeeds or fails on its own; the response lists both.
+ *
+ * Fast path for updating many leads at once. The previous version ran the full single-lead update
+ * for every lead in turn (~10 queries each), so 50 leads took 10-25 s and could hit Vercel's
+ * function time limit. Now:
+ *   1. all leads are loaded in ONE query and every rule is checked in memory,
+ *   2. all valid leads are written in ONE transaction (a few updateMany/createMany statements),
+ *   3. the saved rows are read back in ONE query and returned.
+ * Leads that break a rule are reported individually; the rest are saved together.
  */
 export async function bulkUpdateLeadStage(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
+    const startedAt = Date.now();
     const leadIds: string[] = Array.isArray(req.body?.leadIds)
       ? Array.from(new Set((req.body.leadIds as unknown[]).filter((id): id is string => typeof id === 'string' && id.length > 0)))
       : [];
     if (leadIds.length === 0) throw new BadRequestError('Select at least one lead.');
-    if (leadIds.length > 200) throw new BadRequestError('You can update at most 200 leads at once.');
+    if (leadIds.length > 500) throw new BadRequestError('You can update at most 500 leads at once.');
+    if (req.user!.role === USER_ROLES.SALESMAN) {
+      throw new ForbiddenError("Closer cannot change the Telecaller's Call Outcome.");
+    }
 
     const { leadIds: _ignored, ...payload } = req.body || {};
-    if (!payload.pipelineStage && !payload.lastCallOutcome) {
+    const data = updateStageSchema.parse(payload);
+    if (!data.pipelineStage && !data.lastCallOutcome) {
       throw new BadRequestError('Choose a pipeline stage or call outcome to apply.');
     }
-    if (payload.lastCallOutcome && normalizeCallOutcome(payload.lastCallOutcome) === 'Demo Scheduled') {
-      throw new BadRequestError('Demos must be booked one lead at a time so each gets its own free slot.');
+    if (data.assignedSalesmanId) {
+      throw new BadRequestError('Hand leads over to a closer one at a time.');
     }
 
-    const updated: any[] = [];
+    const tz = getTzOffsetMinutes(req);
+    const now = new Date();
+
+    // ---- rules that are the same for every lead: resolved ONCE ----
+    const targetOutcome = data.lastCallOutcome ? await resolveCallOutcome(data.lastCallOutcome) : undefined;
+    if (targetOutcome && isDemoBooking({ lastCallOutcome: targetOutcome })) {
+      throw new BadRequestError('Demos must be booked one lead at a time so each gets its own free slot.');
+    }
+    const outcomeOption = targetOutcome
+      ? await prisma.callOutcomeOption.findFirst({ where: { name: targetOutcome } })
+      : null;
+    const requiresDateTime = Boolean(outcomeOption?.requiresDateTime) || targetOutcome === 'Call Back Later';
+    const requiresNextFollowUp =
+      Boolean(outcomeOption?.requiresNextFollowUp) ||
+      ['Demo Interested', 'Details Requested', 'Demo Completed', 'Decision Pending'].includes(targetOutcome || '');
+    const outcomeCloses =
+      Boolean(outcomeOption?.closesLead) || targetOutcome === 'Not Interested' || targetOutcome === 'Wrong Number';
+    const outcomeWins = targetOutcome === 'Converted' || targetOutcome === 'Won';
+    const countsAsAttempt = ['No Answer', 'Busy', 'Call Cut', 'Connected – Discussed'].includes(targetOutcome || '');
+
+    let followUpDate: Date | null = null;
+    const rawFollowUp = data.nextFollowUpDate || (data as any).meetingDate;
+    if (rawFollowUp) {
+      followUpDate = new Date(rawFollowUp);
+      if (isNaN(followUpDate.getTime()) || followUpDate.getTime() < Date.now() - 60000) {
+        throw new BadRequestError('Date and time cannot be in the past.');
+      }
+    }
+
+    const isClosingStage = (stage?: string | null) => {
+      if (!stage) return false;
+      const low = stage.toLowerCase();
+      const norm = normalizePipelineStage(stage);
+      return low === 'closed' || low === 'closed won' || low === 'lost' || norm === 'Closed' || norm === 'Closed Won';
+    };
+
+    // ---- load every lead in ONE query and validate in memory ----
+    const rows = await prisma.lead.findMany({
+      where: { id: { in: leadIds }, isDeleted: false },
+      select: {
+        id: true,
+        companyName: true,
+        pipelineStage: true,
+        lastCallOutcome: true,
+        nextFollowUpDate: true,
+        salesStage: true,
+        assignedTelecallerId: true,
+        assignedSalesmanId: true,
+      },
+    });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
     const failed: { id: string; companyName?: string; message: string }[] = [];
+    type Group = { ids: string[]; closes: boolean; wins: boolean };
+    const groups = new Map<string, Group>();
+    const okLeads: typeof rows = [];
 
     for (const id of leadIds) {
-      let attempt = 0;
-      // eslint-disable-next-line no-constant-condition
-      while (true) {
-        attempt++;
+      const lead = byId.get(id);
+      if (!lead) {
+        failed.push({ id, message: 'Lead not found (it may have been deleted).' });
+        continue;
+      }
+      try {
+        assertLeadAccess(req.user, lead);
+      } catch {
+        failed.push({ id, companyName: lead.companyName, message: 'This lead is not assigned to you.' });
+        continue;
+      }
+      const targetPipeline = data.pipelineStage || lead.pipelineStage;
+      const closingPipeline = isClosingStage(targetPipeline);
+      const outcomeChanged = targetOutcome !== undefined && targetOutcome !== lead.lastCallOutcome;
+      if (!closingPipeline && outcomeChanged) {
+        if (requiresDateTime && !followUpDate) {
+          failed.push({ id, companyName: lead.companyName, message: `"${targetOutcome}" needs a date & time.` });
+          continue;
+        }
+        if (requiresNextFollowUp && !followUpDate && !lead.nextFollowUpDate) {
+          failed.push({ id, companyName: lead.companyName, message: `"${targetOutcome}" needs a next follow-up date.` });
+          continue;
+        }
+      }
+      const closes = closingPipeline || outcomeCloses;
+      const finalOutcome = targetOutcome !== undefined ? targetOutcome : lead.lastCallOutcome;
+      if (!closes && followUpDate && isDemoBooking({ lastCallOutcome: finalOutcome, salesStage: lead.salesStage, pipelineStage: targetPipeline })) {
+        failed.push({ id, companyName: lead.companyName, message: 'Has a demo booked: reschedule demos one at a time.' });
+        continue;
+      }
+      const wins = outcomeWins || targetPipeline === 'Closed Won';
+      const key = `${closes}|${wins}`;
+      const g = groups.get(key) || { ids: [], closes, wins };
+      g.ids.push(id);
+      groups.set(key, g);
+      okLeads.push(lead);
+    }
+
+    // ---- write everything in ONE transaction ----
+    if (okLeads.length > 0) {
+      // Prisma query promises can be awaited only once, so the batch is rebuilt for every attempt
+      const buildOps = (): any[] => {
+      const ops: any[] = [];
+      groups.forEach((g) => {
+        const set: any = { lastStatusUpdatedAt: now, lastActivityAt: now };
+        if (data.pipelineStage) set.pipelineStage = data.pipelineStage;
+        if (targetOutcome !== undefined) set.lastCallOutcome = targetOutcome;
+        if (countsAsAttempt) {
+          set.lastContactDate = now;
+          set.callAttempts = { increment: 1 };
+        }
+        if (data.nextAction !== undefined) set.nextAction = data.nextAction;
+        if (g.closes) set.nextFollowUpDate = null;
+        else if (followUpDate) set.nextFollowUpDate = followUpDate;
+        if (g.wins) {
+          set.pipelineStage = 'Closed Won';
+          set.salesStage = 'CONVERTED';
+          set.convertedAt = now;
+          set.nextFollowUpDate = null;
+        }
+        ops.push(prisma.lead.updateMany({ where: { id: { in: g.ids } }, data: set }));
+        if (g.closes || g.wins) {
+          ops.push(
+            prisma.followUpTask.updateMany({
+              where: { leadId: { in: g.ids }, status: 'PENDING' },
+              data: { status: 'COMPLETED', completedAt: now },
+            })
+          );
+        }
+      });
+
+      const followUpIds = Array.from(groups.values())
+        .filter((g) => !g.closes && !g.wins)
+        .flatMap((g) => g.ids);
+      if (followUpDate && followUpIds.length > 0) {
+        // one pending task per lead: supersede old ones, then create the new ones
+        ops.push(
+          prisma.followUpTask.updateMany({
+            where: { leadId: { in: followUpIds }, status: 'PENDING' },
+            data: { status: 'CANCELLED' },
+          })
+        );
+        ops.push(
+          prisma.followUpTask.createMany({
+            data: followUpIds.map((leadId) => ({
+              leadId,
+              assignedUserId: req.user!.id,
+              taskType: data.pipelineStage === 'Demo' || targetOutcome === 'Demo Interested' ? 'DEMO' : 'CALL',
+              dueDate: followUpDate!,
+              dueTime: localTimeHHmm(followUpDate!, tz),
+              notes: `Scheduled follow-up for ${targetOutcome || data.pipelineStage} (bulk update)`,
+            })),
+          })
+        );
+      }
+
+      ops.push(
+        prisma.leadActivity.createMany({
+          data: okLeads.map((lead) => {
+            const newPipeline = data.pipelineStage || lead.pipelineStage;
+            return {
+              leadId: lead.id,
+              userId: req.user!.id,
+              type: 'STAGE_CHANGED' as const,
+              description: `Pipeline set to "${newPipeline}"${targetOutcome ? `, Outcome: "${targetOutcome}"` : ''} by ${req.user!.name} (bulk update of ${okLeads.length}).${followUpDate ? ` (Follow-up: ${followUpDate.toISOString()})` : ''}`,
+              metadata: {
+                oldStage: lead.pipelineStage,
+                oldOutcome: lead.lastCallOutcome,
+                newPipeline,
+                newOutcome: targetOutcome ?? null,
+                followUpDate: followUpDate ? followUpDate.toISOString() : null,
+                bulk: true,
+              },
+            };
+          }),
+        })
+      );
+
+      return ops;
+      };
+
+      // All-or-nothing transaction, retried on a dropped connection (nothing is ever half-saved)
+      for (let attempt = 1; ; attempt++) {
         try {
-          const result = await performLeadStageUpdate(req, id, payload);
-          updated.push(result.updated);
+          await prisma.$transaction(buildOps());
           break;
         } catch (err: any) {
-          const transient = /closed the connection|Can't reach database|Timed out fetching|Too many connections|ECONNRESET/i.test(
-            String(err?.message || '')
-          ) || ['P1001', 'P1017', 'P2024'].includes(err?.code);
-          if (transient && attempt < 3) {
-            await new Promise((r) => setTimeout(r, 300 * attempt));
-            continue;
-          }
-          let companyName: string | undefined;
-          try {
-            companyName = (await prisma.lead.findUnique({ where: { id }, select: { companyName: true } }))?.companyName;
-          } catch {
-            /* ignore */
-          }
-          failed.push({
-            id,
-            companyName,
-            message: err?.statusCode ? err.message : 'Database error, please retry this lead.',
-          });
-          break;
+          const transient =
+            ['P1001', 'P1017', 'P2024', 'P2034'].includes(err?.code) ||
+            /closed the connection|Can't reach database|Timed out fetching|Too many connections|ECONNRESET|deadlock/i.test(String(err?.message || ''));
+          if (!transient || attempt >= 3) throw err;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
         }
       }
     }
 
+    // ---- read the saved rows back in ONE query ----
+    const okIds = okLeads.map((l) => l.id);
+    const updated = okIds.length
+      ? await prisma.lead.findMany({
+          where: { id: { in: okIds } },
+          include: {
+            assignedTelecaller: { select: { id: true, name: true, email: true } },
+            assignedSalesman: { select: { id: true, name: true, email: true } },
+          },
+        })
+      : [];
+
+    console.log(`[bulkUpdateLeadStage] ${okIds.length} saved, ${failed.length} skipped in ${Date.now() - startedAt} ms`);
     sendSuccess(
       res,
-      { updated, failed },
-      failed.length === 0
-        ? `${updated.length} lead(s) updated`
-        : `${updated.length} updated, ${failed.length} failed`
+      { updated, failed, total: leadIds.length },
+      failed.length === 0 ? `All ${okIds.length} leads updated` : `${okIds.length} updated, ${failed.length} not updated`
     );
   } catch (error) {
     next(error);

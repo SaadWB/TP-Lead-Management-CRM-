@@ -8,7 +8,7 @@ import { localDateTimeToUtc, localDateKey, localTimeHHmm } from '../utils/timezo
  * A demo occupies DEMO_DURATION_MINUTES; another demo may not START inside that window.
  * Slots are offered every DEMO_STEP_MINUTES between DEMO_FIRST_SLOT and DEMO_LAST_SLOT (local time).
  */
-export const DEMO_DURATION_MINUTES = Math.max(15, parseInt(process.env.DEMO_DURATION_MINUTES || '60', 10) || 60);
+export const DEMO_DURATION_MINUTES = Math.max(15, parseInt(process.env.DEMO_DURATION_MINUTES || '30', 10) || 30);
 export const DEMO_STEP_MINUTES = 30;
 const DEMO_FIRST_SLOT = process.env.DEMO_FIRST_SLOT || '09:00';
 const DEMO_LAST_SLOT = process.env.DEMO_LAST_SLOT || '20:00';

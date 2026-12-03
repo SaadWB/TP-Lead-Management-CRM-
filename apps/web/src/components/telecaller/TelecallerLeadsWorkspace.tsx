@@ -19,6 +19,7 @@ import {
   useSWRData,
   invalidateCache,
   updateCachedLead,
+  updateCachedLeads,
   patchCachedLead,
   beginLeadMutation,
   endLeadMutation,
@@ -57,7 +58,7 @@ import {
 } from '@/lib/utils';
 import { localDateKey, addDaysToDateKey, dateKeyBounds } from '@/lib/dateUtils';
 import { useOutcomeRules } from '@/lib/outcomeRules';
-import { enqueueLeadSave, reportBulkResult } from '@/lib/leadSaveQueue';
+import { enqueueLeadSave } from '@/lib/leadSaveQueue';
 import { SaveStatusToast } from '@/components/leads/SaveStatusToast';
 import { DemoSlotPicker } from '@/components/leads/DemoSlotPicker';
 import { WhatsAppButton, WhatsAppIcon } from '@/components/leads/WhatsAppButton';
@@ -279,6 +280,12 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
   const [bulkOutcome, setBulkOutcome] = useState('');
   const [bulkFollowUp, setBulkFollowUp] = useState('');
   const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkResult, setBulkResult] = useState<{
+    saved: number;
+    total: number;
+    failed: { id: string; companyName?: string; message: string }[];
+    error?: string;
+  } | null>(null);
 
   // Server-confirmed copy of each lead while saves are pending, and edit counters (latest edit wins)
   const confirmedLeadRef = useRef(new Map<string, Lead>());
@@ -836,16 +843,15 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
       ...(bulkFollowUp && bulkNeedsDate ? { nextFollowUpDate: bulkFollowUp } : {}),
       ...(closes ? { nextFollowUpDate: null } : {}),
     };
-    ids.forEach((id) => {
-      pinRow(id);
-      beginLeadMutation(id);
-      patchCachedLead(id, optimistic);
-    });
+    // One optimistic update for all rows (not one per row)
+    setRecentlyUpdatedIds((prev) => new Set([...prev, ...ids]));
+    ids.forEach((id) => beginLeadMutation(id));
+    updateCachedLeads(ids.map((id) => ({ id, ...optimistic })));
     setBulkSaving(true);
-    const label = `${ids.length} lead${ids.length === 1 ? '' : 's'} updated`;
+    setBulkResult(null);
     try {
-      // One request; the server updates the leads one after another and reports each result
-      const res = await enqueueLeadSave('__bulk__', label, () =>
+      // One request: the server checks every lead and saves all valid ones in a single transaction
+      const res = await enqueueLeadSave('__bulk__', `${ids.length} leads updated`, () =>
         api.post<{ updated: Lead[]; failed: { id: string; companyName?: string; message: string }[] }>('/leads/bulk-stage', {
           leadIds: ids,
           ...(bulkPipeline ? { pipelineStage: bulkPipeline } : {}),
@@ -855,18 +861,11 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
       );
       const updated = res.data?.updated || [];
       const failed = res.data?.failed || [];
-      updated.forEach((l) => updateCachedLead(l));
-      failed.forEach((f) => {
-        const prev = before.get(f.id);
-        if (prev) updateCachedLead(prev);
-      });
+      updateCachedLeads(updated);
+      updateCachedLeads(failed.map((f) => before.get(f.id)).filter(Boolean) as Lead[]);
+      setBulkResult({ saved: updated.length, total: ids.length, failed });
       if (failed.length > 0) {
-        reportBulkResult(
-          0,
-          failed.map((f) => ({ leadId: f.id, label: f.companyName || 'Lead', message: f.message })),
-          label
-        );
-        // keep the failed ones selected so they can be retried
+        // keep the failed ones selected so they can be fixed and retried
         setSelectedIds(new Set(failed.map((f) => f.id)));
       } else {
         setSelectedIds(new Set());
@@ -875,14 +874,16 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
         setBulkFollowUp('');
       }
       invalidateCache('/reports');
-    } catch (err) {
-      // Whole request failed: put every row back to its saved value
-      before.forEach((l) => updateCachedLead(l));
+    } catch (err: any) {
+      // Whole request failed: nothing was saved, put every row back
+      updateCachedLeads(Array.from(before.values()));
+      setBulkResult({ saved: 0, total: ids.length, failed: [], error: err?.message || 'Could not save. Nothing was changed; please try again.' });
     } finally {
       ids.forEach((id) => endLeadMutation(id));
       setBulkSaving(false);
     }
   }
+
 
   // Revert via Undo
   async function handleUndo() {
@@ -928,7 +929,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
       lead,
       { pipelineStage: newStage as any, ...(closing ? { nextFollowUpDate: null } : {}) },
       () =>
-        api.post<Lead>(`/leads/${lead.id}/stage`, {
+        api.post<Lead>(`/leads/${lead.id}/stage?view=table`, {
           pipelineStage: newStage,
           lastCallOutcome: lead.lastCallOutcome || null,
         }),
@@ -1005,7 +1006,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
         ...(extraPayload.nextAction !== undefined ? { nextAction: extraPayload.nextAction } : {}),
       },
       () =>
-        api.post<Lead>(`/leads/${lead.id}/stage`, {
+        api.post<Lead>(`/leads/${lead.id}/stage?view=table`, {
           pipelineStage: targetPipeline,
           lastCallOutcome: newOutcome,
           ...extraPayload,
@@ -1574,6 +1575,58 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
           </div>
         </div>
 
+        {/* Bulk update result: stays until dismissed so nobody misses it */}
+        {bulkResult && (
+          <div
+            role="status"
+            className={`flex items-start justify-between gap-3 rounded-xl px-4 py-3 border text-xs font-semibold ${
+              bulkResult.error
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : bulkResult.failed.length > 0
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              {bulkResult.error ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              ) : bulkResult.failed.length > 0 ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <p className="font-extrabold">
+                  {bulkResult.error
+                    ? `Bulk update failed: none of the ${bulkResult.total} leads were changed.`
+                    : bulkResult.failed.length === 0
+                      ? `All ${bulkResult.saved} leads were updated and saved.`
+                      : `${bulkResult.saved} of ${bulkResult.total} leads saved. ${bulkResult.failed.length} not updated (still selected):`}
+                </p>
+                {bulkResult.error && <p className="mt-0.5 font-medium">{bulkResult.error}</p>}
+                {bulkResult.failed.length > 0 && (
+                  <ul className="mt-1 space-y-0.5 font-medium">
+                    {bulkResult.failed.slice(0, 6).map((f) => (
+                      <li key={f.id}>
+                        {f.companyName || 'Lead'}: {f.message}
+                      </li>
+                    ))}
+                    {bulkResult.failed.length > 6 && <li>+{bulkResult.failed.length - 6} more</li>}
+                  </ul>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBulkResult(null)}
+              className="p-1 rounded hover:bg-black/5 shrink-0 cursor-pointer"
+              aria-label="Dismiss"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Bulk status bar (shown when leads are selected) */}
         {selectedIds.size > 0 && (
           <div className="sticky top-2 z-40 flex flex-wrap items-center gap-2 bg-slate-900 text-white rounded-xl px-3 py-2.5 shadow-2xl">
@@ -1627,7 +1680,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
               onClick={applyBulkUpdate}
               className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-extrabold cursor-pointer"
             >
-              {bulkSaving ? 'Saving…' : `Apply to ${selectedIds.size}`}
+              {bulkSaving ? `Saving ${selectedIds.size} leads…` : `Apply to ${selectedIds.size}`}
             </button>
             <button
               type="button"
@@ -2461,18 +2514,12 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
               ) : (
                 <div className="space-y-3">
                   {promptTarget.newOutcome === DEMO_OUTCOME ? (
-                    <>
-                      <p className="text-xs text-slate-600">
-                        Pick a <strong className="text-emerald-700">free</strong> slot. Booked slots belong to other
-                        leads and cannot be chosen. The lead moves to the{' '}
-                        <strong className="text-sky-700">{promptTarget.suggestedPipeline}</strong> stage.
-                      </p>
-                      <DemoSlotPicker
-                        leadId={promptTarget.lead.id}
-                        value={promptInputDate || null}
-                        onChange={(iso) => setPromptInputDate(iso || '')}
-                      />
-                    </>
+                    // Demo: the calendar is the whole popup (no extra fields)
+                    <DemoSlotPicker
+                      leadId={promptTarget.lead.id}
+                      value={promptInputDate || null}
+                      onChange={(iso) => setPromptInputDate(iso || '')}
+                    />
                   ) : (
                     <>
                       <p className="text-xs text-slate-600">
@@ -2488,6 +2535,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                       />
                     </>
                   )}
+                  {promptTarget.newOutcome !== DEMO_OUTCOME && (
                   <div>
                     <label className="text-[11px] font-bold text-slate-700 block mb-1">
                       Next Action Description (Recommended)
@@ -2500,6 +2548,7 @@ export function TelecallerLeadsWorkspace({ mode = 'all', topSlot }: TelecallerLe
                       className="w-full text-xs border border-slate-200 rounded-xl p-2.5 focus:outline-none focus:ring-1 focus:ring-sky-500"
                     />
                   </div>
+                  )}
                 </div>
               )}
 

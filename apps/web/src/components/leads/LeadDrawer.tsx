@@ -185,6 +185,12 @@ export function LeadDrawer({
 
   async function handleOutcomeChange(newOutcome: string) {
     if (!lead) return;
+    if (newOutcome === 'Demo Scheduled' && newOutcome !== lead.lastCallOutcome) {
+      // Only the demo calendar popup; the outcome is saved when a free slot is booked
+      setScheduleTargetStage('Demo Scheduled');
+      setShowScheduleModal(true);
+      return;
+    }
     const targetOutcome = newOutcome || null;
     const updatedLead: Lead = {
       ...lead,
@@ -509,7 +515,7 @@ export function LeadDrawer({
       setShowHandoverModal(true);
       return;
     }
-    if (newStage === 'Callback Requested' || newStage === 'Demo Requested') {
+    if (newStage === 'Callback Requested' || newStage === 'Demo Requested' || newStage === 'Demo') {
       setScheduleTargetStage(newStage);
       setShowScheduleModal(true);
       return;

@@ -104,15 +104,34 @@ export function getCacheKey(endpoint: string, params?: Record<string, any>): str
 
 const SESSION_CACHE_PREFIX = 'crm_c:';
 
+/*
+ * Writing a list of thousands of leads to sessionStorage takes tens of milliseconds and blocks the
+ * page. It used to happen on EVERY single lead edit (and once per lead during bulk updates), which
+ * froze the screen. Writes are now batched: at most one write per cache key every 400 ms.
+ */
+const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+function persistSoon(key: string): void {
+  if (typeof window === 'undefined') return;
+  const existing = persistTimers.get(key);
+  if (existing) clearTimeout(existing);
+  persistTimers.set(
+    key,
+    setTimeout(() => {
+      persistTimers.delete(key);
+      const entry = memoryCache.get(key);
+      if (!entry) return;
+      try {
+        sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify(entry));
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 400)
+  );
+}
+
 export function setMemoryCache<T>(key: string, data: T): void {
   memoryCache.set(key, { data, timestamp: Date.now() });
-  if (typeof window !== 'undefined') {
-    try {
-      sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify({ data, timestamp: Date.now() }));
-    } catch {
-      // ignore storage quota errors
-    }
-  }
+  persistSoon(key);
   const set = listeners.get(key);
   if (set) {
     set.forEach((fn) => fn(data));
@@ -233,38 +252,47 @@ export function removeCachedLead(leadId: string): void {
  */
 export function updateCachedLead(updatedLead: any): void {
   if (!updatedLead || !updatedLead.id) return;
-  leadMutationAt.set(updatedLead.id, Date.now());
+  updateCachedLeads([updatedLead]);
+}
+
+/**
+ * Merges many updated leads into every cached list in ONE pass per list (bulk updates used to
+ * copy and re-serialize the whole list once per lead).
+ */
+export function updateCachedLeads(updatedLeads: any[]): void {
+  const valid = (updatedLeads || []).filter((l) => l && l.id);
+  if (valid.length === 0) return;
+  const now = Date.now();
+  const byId = new Map<string, any>();
+  valid.forEach((l) => {
+    leadMutationAt.set(l.id, now);
+    byId.set(l.id, { ...(byId.get(l.id) || {}), ...l });
+  });
+
   memoryCache.forEach((entry, key) => {
     if (key.startsWith('/leads') && Array.isArray(entry.data)) {
-      const idx = entry.data.findIndex((l: any) => l.id === updatedLead.id);
-      if (idx !== -1) {
-        const nextList = [...entry.data];
-        nextList[idx] = { ...nextList[idx], ...updatedLead };
-        entry.data = nextList;
-        entry.timestamp = Date.now();
-        if (typeof window !== 'undefined') {
-          try {
-            sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify(entry));
-          } catch {}
-        }
-        const set = listeners.get(key);
-        if (set) {
-          set.forEach((fn) => fn(nextList));
-        }
-      }
-    } else if (key === `/leads/${updatedLead.id}` && entry.data) {
-      const nextItem = { ...entry.data, ...updatedLead };
+      let changed = false;
+      const nextList = entry.data.map((item: any) => {
+        const upd = item && byId.get(item.id);
+        if (!upd) return item;
+        changed = true;
+        return { ...item, ...upd };
+      });
+      if (!changed) return;
+      entry.data = nextList;
+      entry.timestamp = now;
+      persistSoon(key);
+      listeners.get(key)?.forEach((fn) => fn(nextList));
+    } else if (key.startsWith('/leads/') && entry.data && byId.has(entry.data.id)) {
+      const nextItem = { ...entry.data, ...byId.get(entry.data.id) };
       entry.data = nextItem;
-      entry.timestamp = Date.now();
-      const set = listeners.get(key);
-      if (set) {
-        set.forEach((fn) => fn(nextItem));
-      }
+      entry.timestamp = now;
+      listeners.get(key)?.forEach((fn) => fn(nextItem));
     }
   });
 
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('crm:lead-updated', { detail: { lead: updatedLead } }));
+    window.dispatchEvent(new CustomEvent('crm:lead-updated', { detail: { leads: Array.from(byId.values()) } }));
   }
 }
 
@@ -374,22 +402,24 @@ export function useSWRData<T>(
 
     // 5. In-place sync on instant lead update
     const handleLeadUpdated = (e: Event) => {
-      const customEvent = e as CustomEvent<{ lead: any }>;
-      const updated = customEvent.detail?.lead;
-      if (!updated || !updated.id) return;
+      const detail = (e as CustomEvent<{ lead?: any; leads?: any[] }>).detail || {};
+      const list = detail.leads || (detail.lead ? [detail.lead] : []);
+      if (list.length === 0) return;
+      const byId = new Map<string, any>(list.filter((l) => l && l.id).map((l) => [l.id, l]));
       setData((prev: any) => {
         if (!prev) return prev;
         if (Array.isArray(prev)) {
-          const idx = prev.findIndex((l: any) => l.id === updated.id);
-          if (idx === -1) return prev;
-          const next = [...prev];
-          next[idx] = { ...next[idx], ...updated };
-          return next as any;
+          let changed = false;
+          const next = prev.map((item: any) => {
+            const upd = item && byId.get(item.id);
+            if (!upd) return item;
+            changed = true;
+            return { ...item, ...upd };
+          });
+          return (changed ? next : prev) as any;
         }
-        if (prev.id === updated.id) {
-          return { ...prev, ...updated } as any;
-        }
-        return prev;
+        const upd = byId.get(prev.id);
+        return upd ? ({ ...prev, ...upd } as any) : prev;
       });
     };
     window.addEventListener('crm:lead-updated', handleLeadUpdated);
